@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+/models/
+.env
+.env.*
+*.db
+*.sqlite
+settings.json
+memory.json

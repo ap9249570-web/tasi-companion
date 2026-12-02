@@ -1,0 +1,79 @@
+<!doctype html>
+<!-- Невидимое окно постоянных глаз: держит поток экрана и сам готовит кадры (уменьшение, отпечаток, JPEG),
+     чтобы главный процесс Tasi не стопорился и персонаж не дёргался. Кадры никуда не сохраняются. -->
+<meta charset="utf-8" />
+<script>
+  let stream = null;
+  let latest = null; // последний кадр с экрана (VideoFrame или ImageBitmap)
+  let reading = false;
+
+  async function startEye() {
+    if (stream && stream.active) return;
+    stopEye();
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 2 } }, audio: false });
+    const track = stream.getVideoTracks()[0];
+    if (!track) throw new Error('нет видео с экрана');
+    if (typeof MediaStreamTrackProcessor === 'function') {
+      // Читаем кадры непрерывно и держим только последний: на неподвижном экране новых кадров нет.
+      const reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable.getReader();
+      reading = true;
+      (async () => {
+        while (reading) {
+          const { value, done } = await reader.read().catch(() => ({ done: true }));
+          if (done) break;
+          latest?.close?.();
+          latest = value;
+        }
+      })();
+    } else {
+      const cap = new ImageCapture(track);
+      reading = true;
+      (async () => {
+        while (reading && track.readyState === 'live') {
+          const bmp = await cap.grabFrame().catch(() => null);
+          if (bmp) {
+            latest?.close?.();
+            latest = bmp;
+          }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      })();
+    }
+  }
+
+  function stopEye() {
+    reading = false;
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+    latest?.close?.();
+    latest = null;
+  }
+
+  // Кадр: отпечаток 32×18 в оттенках серого и, если нужно, JPEG шириной width.
+  async function grabEye(width, quality) {
+    await startEye();
+    for (let i = 0; !latest && i < 40; i++) await new Promise((r) => setTimeout(r, 100));
+    if (!latest) throw new Error('экран не прислал кадр');
+    const fw = latest.displayWidth || latest.width;
+    const fh = latest.displayHeight || latest.height;
+    const small = new OffscreenCanvas(32, 18);
+    const sctx = small.getContext('2d', { willReadFrequently: true });
+    sctx.drawImage(latest, 0, 0, 32, 18);
+    const px = sctx.getImageData(0, 0, 32, 18).data;
+    const sig = new Array(32 * 18);
+    for (let i = 0; i < sig.length; i++) sig[i] = (px[i * 4 + 2] + px[i * 4 + 1] * 2 + px[i * 4]) >> 2;
+    let jpeg = '';
+    if (width) {
+      const w = Math.min(width, fw);
+      const h = Math.round((fh * w) / fw);
+      const big = new OffscreenCanvas(w, h);
+      big.getContext('2d').drawImage(latest, 0, 0, w, h);
+      const blob = await big.convertToBlob({ type: 'image/jpeg', quality: quality || 0.7 });
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      jpeg = btoa(bin);
+    }
+    return { sig, jpeg, width: fw, height: fh };
+  }
+</script>

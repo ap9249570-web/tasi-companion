@@ -1,0 +1,10 @@
+[["vrma","idle","idle_loop.vrma"],
+ ["walk","walk","dataset-2_walk_feminine_001.bvh"],
+ ["walk","walk2","dataset-1_walk_feminine_001.bvh"],
+ ["walk","walk3","dataset-1_walk_happy_001.bvh"],
+ ["once","wave","dataset-2_wave-right-hand_feminine_001.bvh"],
+ ["once","bow","dataset-1_bow_feminine_001.bvh"],
+ ["once","stretch","dataset-2_raise-up-both-hands_feminine_001.bvh"],
+ ["once","joy","dataset-2_wave-both-hands_youthful_001.bvh"],
+ ["once","byebye","dataset-1_byebye_feminine_001.bvh"],
+ ["once","respond","dataset-1_respond_normal_001.bvh"]]

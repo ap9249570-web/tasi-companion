@@ -1,0 +1,76 @@
+<!doctype html><html><body><script type="module">
+import * as T from './vendor.js';
+const MAPS = {
+  ual1: { hips:'DEF-hips', spine:'DEF-spine.001', chest:'DEF-spine.002', upperChest:'DEF-spine.003', neck:'DEF-neck', head:'DEF-head',
+    Shoulder:'DEF-shoulder.S', UpperArm:'DEF-upper_arm.S', LowerArm:'DEF-forearm.S', Hand:'DEF-hand.S',
+    UpperLeg:'DEF-thigh.S', LowerLeg:'DEF-shin.S', Foot:'DEF-foot.S', Toes:'DEF-toe.S',
+    Index:'DEF-f_index.0N.S', Middle:'DEF-f_middle.0N.S', Ring:'DEF-f_ring.0N.S', Little:'DEF-f_pinky.0N.S', Thumb:'DEF-thumb.0N.S', L:'L', R:'R' },
+  ual2: { hips:'pelvis', spine:'spine_01', chest:'spine_02', upperChest:'spine_03', neck:'neck_01', head:'Head',
+    Shoulder:'clavicle_S', UpperArm:'upperarm_S', LowerArm:'lowerarm_S', Hand:'hand_S',
+    UpperLeg:'thigh_S', LowerLeg:'calf_S', Foot:'foot_S', Toes:'ball_S',
+    Index:'index_0N_S', Middle:'middle_0N_S', Ring:'ring_0N_S', Little:'pinky_0N_S', Thumb:'thumb_0N_S', L:'l', R:'r' },
+};
+// VRM-иерархия: кость -> родитель
+const PARENT = { spine:'hips', chest:'spine', upperChest:'chest', neck:'upperChest', head:'neck' };
+const BONES = ['hips','spine','chest','upperChest','neck','head'];
+for (const s of ['left','right']) {
+  const add = (n,p) => { BONES.push(s+n); PARENT[s+n] = p ? s+p : 'upperChest'; };
+  add('Shoulder'); add('UpperArm','Shoulder'); add('LowerArm','UpperArm'); add('Hand','LowerArm');
+  BONES.push(s+'UpperLeg'); PARENT[s+'UpperLeg']='hips'; add('LowerLeg','UpperLeg'); add('Foot','LowerLeg'); add('Toes','Foot');
+  for (const f of ['Thumb','Index','Middle','Ring','Little']) {
+    const js = f==='Thumb' ? ['Metacarpal','Proximal','Distal'] : ['Proximal','Intermediate','Distal'];
+    js.forEach((j,i)=>add(f+j, i? f+js[i-1] : 'Hand'));
+  }
+}
+function srcName(map, vb) {
+  if (map[vb]) return map[vb];
+  const side = vb.startsWith('left') ? map.L : map.R;
+  const rest = vb.replace(/^(left|right)/,'');
+  for (const f of ['Thumb','Index','Middle','Ring','Little']) if (rest.startsWith(f)) {
+    const j = rest.slice(f.length); const n = { Metacarpal:1, Proximal: f==='Thumb'?2:1, Intermediate:2, Distal:3 }[j];
+    return map[f].replace('N', n).replace('S', side);
+  }
+  return map[rest].replace("S", side);
+}
+const loaded = {};
+async function load(lib) {
+  if (loaded[lib]) return loaded[lib];
+  const g = await new T.GLTFLoader().loadAsync(lib + '.glb');
+  const nodes = {}; g.scene.traverse(o => { if (o.isBone || o.type==='Bone' || o.isObject3D) nodes[o.name] = nodes[o.name] || o; });
+  return (loaded[lib] = { g, nodes, mixer: new T.AnimationMixer(g.scene) });
+}
+function sample(L, clip, t) { L.mixer.stopAllAction(); const a = L.mixer.clipAction(clip); a.reset().play(); L.mixer.setTime(t); L.g.scene.updateMatrixWorld(true); }
+const wq = (o) => o.getWorldQuaternion(new T.Quaternion());
+const wp = (o) => o.getWorldPosition(new T.Vector3());
+window.convert = async (job) => {
+  const [lib, clipName, opt] = job; const L = await load(lib); const map = MAPS[lib];
+  const clip = L.g.animations.find(a => a.name === clipName); if (!clip) return { error: 'no clip ' + clipName };
+  const tpose = L.g.animations.find(a => a.name === 'A_TPose');
+  const src = {}; for (const b of BONES) { src[b] = L.nodes[T.PropertyBinding.sanitizeNodeName(srcName(map, b))]; if (!src[b]) return { error: 'no bone ' + srcName(map,b) }; }
+  sample(L, tpose, 0);
+  const rest = {}; for (const b of BONES) rest[b] = wq(src[b]).invert();
+  const hipsRest = wp(src.hips); const footY = Math.min(wp(src.leftFoot).y, wp(src.rightFoot).y);
+  const hipsH = hipsRest.y - footY + 0.0;
+  // куда смотрит: левая рука должна быть на +X (смотрит на +Z)
+  const flip = wp(src.leftHand).x < 0;
+  const Ry = new T.Quaternion().setFromAxisAngle(new T.Vector3(0,1,0), Math.PI), RyI = Ry.clone().invert();
+  const fps = 30; const from = opt?.from ?? 0; const to = Math.min(opt?.to ?? clip.duration, clip.duration);
+  const frames = Math.max(2, Math.round((to - from) * fps) + (opt?.loop ? 0 : 1));
+  const tracks = {}; for (const b of BONES) if (b !== 'hips' || true) tracks[b] = [];
+  const hips = [];
+  for (let k = 0; k < frames; k++) {
+    sample(L, clip, from + k / fps);
+    const D = {};
+    for (const b of BONES) { let d = wq(src[b]).multiply(rest[b]); if (flip) d = Ry.clone().multiply(d).multiply(RyI); D[b] = d; }
+    for (const b of BONES) {
+      const local = PARENT[b] ? D[PARENT[b]].clone().invert().multiply(D[b]) : D[b];
+      tracks[b].push(local.x, local.y, local.z, local.w);
+    }
+    const p = wp(src.hips).sub(hipsRest).divideScalar(hipsH); if (flip) { p.x = -p.x; p.z = -p.z; }
+    hips.push(p.x, p.y, p.z);
+  }
+  return { fps, frames, loop: !!opt?.loop, hipsNorm: true, hips, tracks, dur: clip.duration, flip, hipsH };
+};
+window.list = async (lib) => (await load(lib)).g.animations.map(a => a.name + ':' + a.duration.toFixed(2));
+window.ready = true;
+</script></body></html>

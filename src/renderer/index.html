@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; media-src 'self' blob:" />
+  <title>Tasi</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="compact" data-tab="chat">
+  <!-- Иконки в стиле Lucide (lucide.dev, лицензия ISC): тонкие линии, одинаковая толщина. -->
+  <svg class="sprite" aria-hidden="true">
+    <defs>
+      <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+      <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol>
+      <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></symbol>
+      <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
+      <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/></symbol>
+      <symbol id="i-wave" viewBox="0 0 24 24"><path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/></symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M10 3.5 11.8 8.2 16.5 10l-4.7 1.8L10 16.5l-1.8-4.7L3.5 10l4.7-1.8Z"/><path d="M18.5 14.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9Z"/><path d="M18 3v4M16 5h4"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5Z"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+      <symbol id="i-new-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/><path d="M12 7v6M9 10h6"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></symbol>
+      <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-mode-work" viewBox="0 0 24 24"><path d="M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/><rect x="2" y="6" width="20" height="14" rx="2"/></symbol>
+      <symbol id="i-mode-quiet" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+      <symbol id="i-mode-chatty" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/></symbol>
+      <symbol id="i-ear" viewBox="0 0 24 24"><path d="M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a3.5 3.5 0 1 1-7 0"/><path d="M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4"/></symbol>
+      <symbol id="i-ear-off" viewBox="0 0 24 24"><path d="M6 18.5a3.5 3.5 0 1 0 7 0c0-1.57.92-2.52 2.04-3.46"/><path d="M6 8.5c0-.75.13-1.47.36-2.14"/><path d="M8.8 3.15A6.5 6.5 0 0 1 19 8.5c0 1.63-.44 2.81-1.09 3.76"/><path d="M12.5 6A2.5 2.5 0 0 1 15 8.5"/><path d="M10 13a2 2 0 0 0 1.82-1.18"/><path d="m2 2 20 20"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="card">
+    <header class="drag">
+      <div class="who">
+        <div class="avatar" id="avatar" aria-hidden="true"><span class="eye"></span><span class="eye"></span></div>
+        <div class="who-text">
+          <div class="name" id="companionName">Таси</div>
+          <div class="status" id="status"><span class="dot"></span><span id="statusText">готова к разговору</span><span class="senses no-drag"><button id="seeBadge" class="sense-badge" hidden title="Видит экран (только когда просите). Нажмите, чтобы выключить" aria-label="Выключить «Видеть экран»"><svg><use href="#i-eye"/></svg></button><button id="hearBadge" class="sense-badge" hidden title="Слышит звук компьютера (последние полминуты в памяти, ничего не сохраняется). Нажмите, чтобы выключить" aria-label="Выключить «Слышать звук компьютера»"><svg><use href="#i-headphones"/></svg></button></span></div>
+        </div>
+      </div>
+      <div class="actions no-drag">
+        <button id="modeBtn" class="icon mode-btn" title="Режим общения" aria-label="Режим общения" aria-haspopup="menu" aria-expanded="false"><svg><use href="#i-mode-chatty"/></svg></button>
+        <button id="listenBtn" class="icon listen-btn" title="Всегда слушать (Ctrl+Shift+L)" aria-label="Всегда слушать" aria-pressed="false"><svg><use href="#i-ear-off"/></svg></button>
+        <button id="muteBtn" class="icon" title="Озвучка ответов вкл/выкл (Ctrl+Shift+M)" aria-label="Озвучка"><svg><use href="#i-volume"/></svg></button>
+        <button id="expandBtn" class="icon" title="Развернуть меню" aria-label="Развернуть"><svg><use href="#i-chevron-up"/></svg></button>
+        <button id="settingsBtn" class="icon" title="Настройки" aria-label="Настройки"><svg><use href="#i-sliders"/></svg></button>
+        <button id="hideBtn" class="icon" title="Скрыть чат (Ctrl+Shift+Space — скрыть всё)" aria-label="Скрыть"><svg><use href="#i-minus"/></svg></button>
+      </div>
+    </header>
+
+    <div id="modeMenu" class="mode-menu no-drag" role="menu" hidden>
+      <div class="mode-menu-title">Режим общения</div>
+      <div class="mode-options" data-variant="menu"></div>
+    </div>
+
+    <main id="log" class="page active" data-page="chat" aria-live="polite"></main>
+
+    <section class="page" data-page="persona">
+      <h2>Персонаж</h2>
+      <div class="group">
+        <label>Имя компаньона
+          <input name="name" maxlength="40" />
+        </label>
+        <label>Характер и манера общения
+          <textarea name="persona" rows="6"></textarea>
+        </label>
+        <label class="row switch"><span>Может материться и говорить без фильтров</span><input type="checkbox" name="swearing" /></label>
+      </div>
+      <div class="group">
+        <div class="group-title">Режим общения</div>
+        <div class="mode-options" data-variant="settings"></div>
+        <label>Как часто заговаривать первым
+          <select name="initiative">
+            <option value="off">Никогда, только отвечать</option>
+            <option value="rare">Изредка</option>
+            <option value="normal">Иногда</option>
+            <option value="often">Часто</option>
+          </select>
+        </label>
+        <p class="hint" id="initiativeHint"></p>
+      </div>
+      <div class="group">
+        <div class="group-title">На рабочем столе</div>
+        <label class="row switch"><span>Показывать персонажа</span><input type="checkbox" name="characterEnabled" /></label>
+        <label class="character-opt">Внешность
+          <select name="characterModel">
+            <option value="shino">Шино — тёмные волосы, школьная форма</option>
+            <option value="vita">Вита — белые волосы, футуристичный костюм</option>
+            <option value="classic">Прежняя Таси — футболка и шорты</option>
+          </select>
+        </label>
+        <label class="row switch character-opt"><span>Гулять по экрану</span><input type="checkbox" name="characterWalk" /></label>
+        <label class="row switch character-opt" title="Сидит на верхнем краю активного окна и едет вместе с ним, прячется, когда игра или видео во весь экран (только Windows)"><span>Залезать на окна</span><input type="checkbox" name="characterWindows" /></label>
+        <label class="character-opt"><span class="label-line">Размер <span class="value"><span id="characterHeightValue">400</span> пикс.</span></span>
+          <input type="range" name="characterHeight" min="200" max="720" step="10" />
+        </label>
+        <p class="hint character-opt">Нажмите на неё, чтобы открыть чат. Её можно перетащить мышкой, а колесо мыши над ней меняет размер. Водите курсором по голове, не нажимая, — она обрадуется, что её гладят. Правая кнопка открывает меню. Если долго не трогать компьютер, она сядет и уснёт. В тихом режиме стоит на месте.</p>
+      </div>
+      <p class="hint">Изменения сохраняются сразу.</p>
+    </section>
+
+    <section class="page" data-page="voice">
+      <h2>Голос</h2>
+      <div class="group">
+        <label class="row switch"><span>Озвучивать ответы</span><input type="checkbox" name="autoSpeak" /></label>
+        <label class="row switch"><span>Всегда слушать</span><input type="checkbox" name="alwaysListen" /></label>
+        <label class="row switch" title="Звук и фраза вслух, когда Клод открыл новый PR или его влили"><span>Сообщать об обновлениях от Клода</span><input type="checkbox" name="githubAlerts" /></label>
+        <label>Беседа без имени заканчивается после тишины
+          <select name="convoSeconds">
+            <option value="0">Не вести беседу, звать по имени каждый раз</option>
+            <option value="30">30 секунд</option>
+            <option value="60">1 минута</option>
+            <option value="120">2 минуты</option>
+            <option value="300">5 минут</option>
+          </select>
+        </label>
+        <p class="hint">Микрофон включён постоянно, нажимать ничего не нужно. Компаньон откликается, когда зовёте его по имени («<span class="companion-name">Таси</span>, что такое…»). После этого начинается беседа: можно говорить без имени, пока не скажете «пока» или «хватит» или не помолчите заданное время. Слушает и когда чат скрыт в трей. Микрофон выключается в тихом режиме и кнопкой с ухом. Ctrl+Shift+L или кнопка с ухом вверху.</p>
+        <label>Голос
+          <select name="voice" id="voiceSelect"></select>
+        </label>
+        <div class="fish-box">
+          <label><span>Ключ Fish Audio <span class="hint" id="fishKeyHint"></span></span>
+            <input name="fishKey" type="password" autocomplete="off" placeholder="вставьте ключ" />
+          </label>
+          <button type="button" class="link" data-keypage="fish">Где взять бесплатный ключ?<svg><use href="#i-external"/></svg></button>
+          <label>Голос Fish Audio
+            <input name="fishQuery" type="search" placeholder="поиск, например: аниме" />
+          </label>
+          <select id="fishVoiceSelect"></select>
+          <button type="button" class="link" id="fishFindBtn"><svg><use href="#i-refresh"/></svg>Найти голоса</button>
+        </div>
+        <label><span class="label-line">Скорость речи <span class="value"><span id="rateValue">1.0</span>×</span></span>
+          <input type="range" name="speechRate" min="0.5" max="2" step="0.1" />
+        </label>
+      </div>
+      <button type="button" id="testVoiceBtn" class="wide"><svg><use href="#i-play"/></svg>Проверить голос</button>
+      <p class="hint">Распознавание речи и голоса без пометки «нужен интернет» работают прямо на компьютере. Если голос из интернета не ответил, Таси говорит запасным. Говорить: кнопка микрофона или Ctrl+M.</p>
+    </section>
+
+    <section class="page" data-page="memory">
+      <h2>Память</h2>
+      <div class="group">
+        <label class="row switch"><span>Запоминать важное обо мне</span><input type="checkbox" name="memoryEnabled" /></label>
+      </div>
+      <form id="memoryAdd" class="mem-add">
+        <input id="memoryInput" maxlength="300" autocomplete="off" placeholder="Добавить вручную…" />
+        <button type="submit" class="icon" title="Добавить" aria-label="Добавить"><svg><use href="#i-plus"/></svg></button>
+      </form>
+      <div id="memoryList" class="mem-list"></div>
+      <p class="hint" id="memoryEmpty">Пока ничего не запомнено. Расскажите о себе: как вас зовут, чем занимаетесь, что любите — важное сохранится здесь.</p>
+      <button type="button" id="clearMemoryBtn" class="wide danger"><svg><use href="#i-trash"/></svg><span>Очистить всю память</span></button>
+      <p class="hint with-icon"><svg><use href="#i-lock"/></svg>Память хранится только на этом компьютере. Любой пункт можно исправить (нажмите на текст) или удалить.</p>
+    </section>
+
+    <section class="page" data-page="ai">
+      <h2>ИИ</h2>
+      <div class="group">
+        <label>Кто отвечает
+          <select name="provider">
+            <option value="nvidia">NVIDIA (бесплатно)</option>
+            <option value="claude">Claude (Anthropic, платно)</option>
+          </select>
+        </label>
+
+        <div class="provider-box" data-provider="nvidia">
+          <label><span>Ключ NVIDIA <span class="hint" id="nvidiaKeyHint"></span></span>
+            <input name="nvidiaKey" type="password" autocomplete="off" placeholder="nvapi-…" />
+          </label>
+          <button type="button" class="link" data-keypage="nvidia">Где взять бесплатный ключ?<svg><use href="#i-external"/></svg></button>
+          <label>Модель
+            <select name="nvidiaModel" id="nvidiaModelSelect"></select>
+          </label>
+          <button type="button" class="link" id="refreshModelsBtn"><svg><use href="#i-refresh"/></svg>Обновить список моделей</button>
+        </div>
+
+        <div class="provider-box" data-provider="claude">
+          <label><span>Ключ Anthropic <span class="hint" id="keyHint"></span></span>
+            <input name="apiKey" type="password" autocomplete="off" placeholder="sk-ant-…" />
+          </label>
+          <button type="button" class="link" data-keypage="claude">Где взять ключ?<svg><use href="#i-external"/></svg></button>
+        </div>
+      </div>
+
+      <div class="group">
+        <label class="row switch"><span>Доступ к интернету</span><input type="checkbox" name="webEnabled" /></label>
+      </div>
+      <p class="hint with-icon"><svg><use href="#i-globe"/></svg>Компаньон сам решает, когда поискать в интернете: новости, погода, факты, «что такое…». Можно и попросить открыть ссылку. Источники видны под ответом. Поиск бесплатный и без ключей.</p>
+
+      <div class="group">
+        <label class="row switch"><span>Управление компьютером</span><input type="checkbox" name="pcEnabled" /></label>
+        <label class="row switch pc-opt"><span>Доступ к файлам</span><input type="checkbox" name="pcFiles" /></label>
+      </div>
+      <p class="hint with-icon"><svg><use href="#i-monitor"/></svg>По просьбе открывает программы и сайты, ставит таймеры и будильники, меняет громкость, ставит музыку на паузу, сворачивает окна. С доступом к файлам ищет и открывает файлы в ваших папках. Только эти действия, никаких других команд. Удаление (в корзину), выключение, сон и смену темы делает только после вашего «да».</p>
+
+      <div class="group">
+        <label class="row switch"><span>Видеть экран</span><input type="checkbox" name="seeEnabled" /></label>
+        <label class="row switch see-opt" title="Всё время знает, какое окно открыто, и каждые несколько секунд смотрит на экран своей моделью на видеокарте (Ollama)"><span>Смотреть постоянно</span><input type="checkbox" name="seeAlways" /></label>
+        <label class="row switch see-opt eyes-opt" title="По умолчанию в играх во весь экран глаза на паузе, чтобы не отнимать видеокарту у игры"><span>Смотреть и в играх во весь экран</span><input type="checkbox" name="eyesInGames" /></label>
+        <div class="hint eyes-status" id="eyesStatus" hidden></div>
+        <label class="row switch"><span>Слышать звук компьютера</span><input type="checkbox" name="hearEnabled" /></label>
+        <label class="row switch hear-opt" title="Всё время слышит речь из видео, аниме и стримов и помнит её 15 минут. Распознаёт на этом компьютере, звук никуда не уходит"><span>Слушать постоянно</span><input type="checkbox" name="hearAlways" /></label>
+        <div class="hint eyes-status" id="hearingStatus" hidden></div>
+        <label class="row switch senses-opt"><span>Иногда комментировать самой</span><input type="checkbox" name="senseComments" /></label>
+      </div>
+      <p class="hint with-icon"><svg><use href="#i-eye"/></svg>Глаза: по просьбе («что у меня на экране?», «что за видео?») делает снимок экрана и отдаёт его ИИ со зрением (NVIDIA или Claude), снимок нигде не сохраняется. Если открыт банк, пароли или оплата, снимать не будет. Уши: слышит то, что играет в колонках, распознаёт слова прямо на компьютере и знает название песни или видео из плеера Windows. «Смотреть постоянно»: мгновенно знает, какое окно и вкладка открыты и что играет, а картинку каждые несколько секунд смотрит своя модель на видеокарте, без интернета (нужна бесплатная программа Ollama и модель, например <code>ollama pull qwen3-vl:4b</code>; без неё — облако раз в минуту). Ничего не сохраняет, в играх во весь экран и когда всё скрыто — пауза. «Слушать постоянно»: всё время слышит речь из видео и аниме (распознаёт прямо на компьютере, только куски с речью, процессор занят не больше половины времени) и помнит текст 15 минут, так что можно спросить «что он сейчас сказал?». Свой голос не слышит. Пока включено, в шапке чата горит значок, нажатие выключает. Комментировать сама будет только в разговорном режиме.</p>
+
+      <button type="button" id="saveKeyBtn" class="wide primary"><svg><use href="#i-check"/></svg>Сохранить</button>
+      <p class="hint with-icon"><svg><use href="#i-lock"/></svg>Ключи хранятся только на этом компьютере в зашифрованном виде.</p>
+      <button type="button" id="newChatBtn" class="wide"><svg><use href="#i-new-chat"/></svg>Новый разговор</button>
+      <button type="button" id="quitBtn" class="wide danger"><svg><use href="#i-power"/></svg>Выйти из Tasi</button>
+    </section>
+
+    <div id="bubble" class="bubble" aria-live="polite"></div>
+
+    <form id="composer" class="no-drag">
+      <button type="button" id="micBtn" class="round" title="Говорить (Ctrl+M)" aria-label="Микрофон"><svg><use href="#i-mic"/></svg></button>
+      <textarea id="input" rows="1" placeholder="Напишите сообщение…"></textarea>
+      <button type="submit" id="sendBtn" class="round accent" title="Отправить (Enter)" aria-label="Отправить"><svg><use href="#i-send"/></svg></button>
+    </form>
+
+    <nav id="tabs" class="no-drag">
+      <button data-tab="chat" class="active"><svg><use href="#i-chat"/></svg><span>Чат</span></button>
+      <button data-tab="persona"><svg><use href="#i-smile"/></svg><span>Персонаж</span></button>
+      <button data-tab="voice"><svg><use href="#i-wave"/></svg><span>Голос</span></button>
+      <button data-tab="memory"><svg><use href="#i-brain"/></svg><span>Память</span></button>
+      <button data-tab="ai"><svg><use href="#i-sparkles"/></svg><span>ИИ</span></button>
+    </nav>
+  </div>
+
+  <script src="lipsync.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>
