@@ -41,6 +41,7 @@
       <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
       <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/></symbol>
       <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
       <symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
     </defs>
   </svg>
@@ -50,7 +51,7 @@
       <div class="who">
         <div class="avatar" id="avatar" aria-hidden="true"><span class="eye"></span><span class="eye"></span></div>
         <div class="who-text">
-          <div class="name" id="companionName">Таси</div>
+          <div class="name" id="companionName">Тасси</div>
           <div class="status" id="status"><span class="dot"></span><span id="statusText">готова к разговору</span><span class="senses no-drag"><button id="seeBadge" class="sense-badge" hidden title="Видит экран (только когда просите). Нажмите, чтобы выключить" aria-label="Выключить «Видеть экран»"><svg><use href="#i-eye"/></svg></button><button id="hearBadge" class="sense-badge" hidden title="Слышит звук компьютера (последние полминуты в памяти, ничего не сохраняется). Нажмите, чтобы выключить" aria-label="Выключить «Слышать звук компьютера»"><svg><use href="#i-headphones"/></svg></button></span></div>
         </div>
       </div>
@@ -77,9 +78,21 @@
         <label>Имя компаньона
           <input name="name" maxlength="40" />
         </label>
+        <label>Готовый характер
+          <select id="personaPreset">
+            <option value="">— выбрать, чтобы подставить в поле ниже —</option>
+            <option value="kind">Добрая и заботливая</option>
+            <option value="dominant">Дерзкая и властная (с матом)</option>
+            <option value="tsundere">Цундэрэ</option>
+            <option value="sarcastic">Язвительная и саркастичная</option>
+            <option value="calm">Спокойная и рассудительная</option>
+            <option value="hyper">Весёлая и энергичная</option>
+          </select>
+        </label>
         <label>Характер и манера общения
           <textarea name="persona" rows="6"></textarea>
         </label>
+        <p class="hint">Опишите своими словами, какая она: характер, как говорит, как к вам относится. Она будет держаться этого во всём. Имя можно сменить и в разговоре: «теперь тебя зовут…».</p>
         <label class="row switch"><span>Может материться и говорить без фильтров</span><input type="checkbox" name="swearing" /></label>
       </div>
       <div class="group">
@@ -106,6 +119,7 @@
           </select>
         </label>
         <label class="row switch character-opt"><span>Гулять по экрану</span><input type="checkbox" name="characterWalk" /></label>
+        <label class="row switch character-opt" title="Изредка берёт значок с рабочего стола, играет с ним и кладёт на то же место (только Windows)"><span>Играть со значками</span><input type="checkbox" name="deskPlay" /></label>
         <label class="row switch character-opt" title="Сидит на верхнем краю активного окна и едет вместе с ним, прячется, когда игра или видео во весь экран (только Windows)"><span>Залезать на окна</span><input type="checkbox" name="characterWindows" /></label>
         <label class="character-opt"><span class="label-line">Размер <span class="value"><span id="characterHeightValue">400</span> пикс.</span></span>
           <input type="range" name="characterHeight" min="200" max="720" step="10" />
@@ -120,6 +134,8 @@
       <div class="group">
         <label class="row switch"><span>Озвучивать ответы</span><input type="checkbox" name="autoSpeak" /></label>
         <label class="row switch"><span>Всегда слушать</span><input type="checkbox" name="alwaysListen" /></label>
+        <label class="row switch" title="Начните говорить, пока она отвечает или думает, — она сразу замолчит и выслушает"><span>Можно перебивать голосом</span><input type="checkbox" name="bargeIn" /></label>
+        <label class="row switch" title="Когда вы долго говорите и задумались посреди мысли, она изредка тихо отвечает «угу», «понимаю» — показывает, что слушает"><span>Короткие реакции («угу»)</span><input type="checkbox" name="backchannel" /></label>
         <label class="row switch" title="Звук и фраза вслух, когда Клод открыл новый PR или его влили"><span>Сообщать об обновлениях от Клода</span><input type="checkbox" name="githubAlerts" /></label>
         <label>Беседа без имени заканчивается после тишины
           <select name="convoSeconds">
@@ -130,7 +146,8 @@
             <option value="300">5 минут</option>
           </select>
         </label>
-        <p class="hint">Микрофон включён постоянно, нажимать ничего не нужно. Компаньон откликается, когда зовёте его по имени («<span class="companion-name">Таси</span>, что такое…»). После этого начинается беседа: можно говорить без имени, пока не скажете «пока» или «хватит» или не помолчите заданное время. Слушает и когда чат скрыт в трей. Микрофон выключается в тихом режиме и кнопкой с ухом. Ctrl+Shift+L или кнопка с ухом вверху.</p>
+        <p class="hint">Микрофон включён постоянно, нажимать ничего не нужно. Компаньон откликается, когда зовёте его по имени («<span class="companion-name">Тасси</span>, что такое…»). После этого начинается беседа: можно говорить без имени, пока не скажете «пока» или «хватит» или не помолчите заданное время. Слушает и когда чат скрыт в трей. Микрофон выключается в тихом режиме и кнопкой с ухом. Ctrl+Shift+L или кнопка с ухом вверху.</p>
+        <p class="hint">Перебивать голосом: заговорите, пока <span class="companion-name">Тасси</span> отвечает, — она замолчит за доли секунды и выслушает вас. Её собственный голос из колонок её не перебивает. Работает со «Всегда слушать», а после вопроса через кнопку микрофона микрофон остаётся включённым, пока она отвечает. «Стоп» или «подожди» — просто замолчать.</p>
         <label>Голос
           <select name="voice" id="voiceSelect"></select>
         </label>
@@ -175,6 +192,7 @@
           <select name="provider">
             <option value="nvidia">NVIDIA (бесплатно)</option>
             <option value="claude">Claude (Anthropic, платно)</option>
+            <option value="local">Своя модель (Llama и др., без интернета)</option>
           </select>
         </label>
 
@@ -187,6 +205,26 @@
             <select name="nvidiaModel" id="nvidiaModelSelect"></select>
           </label>
           <button type="button" class="link" id="refreshModelsBtn"><svg><use href="#i-refresh"/></svg>Обновить список моделей</button>
+        </div>
+
+        <div class="provider-box" data-provider="local">
+          <p class="hint local-hw" id="localHw">Проверяю компьютер…</p>
+          <label>Модель (от самых мощных к самым слабым)
+            <select name="localModel" id="localModelSelect"></select>
+          </label>
+          <p class="hint local-info" id="localInfo"></p>
+          <div class="local-progress" id="localProgressBox" hidden>
+            <progress id="localProgress" max="1" value="0"></progress>
+            <span class="hint" id="localProgressText"></span>
+          </div>
+          <div class="local-btns">
+            <button type="button" id="localPullBtn" class="wide primary"><svg><use href="#i-download"/></svg><span>Скачать</span></button>
+            <button type="button" id="localUseBtn" class="wide primary" hidden><svg><use href="#i-check"/></svg><span>Общаться на этой модели</span></button>
+            <button type="button" id="localCancelBtn" class="wide" hidden><svg><use href="#i-stop"/></svg><span>Отменить скачивание</span></button>
+            <button type="button" id="localRemoveBtn" class="wide danger" hidden><svg><use href="#i-trash"/></svg><span>Удалить с компьютера</span></button>
+          </div>
+          <button type="button" class="link" data-keypage="ollama" id="ollamaLink" hidden>Скачать бесплатную программу Ollama<svg><use href="#i-external"/></svg></button>
+          <p class="hint with-icon"><svg><use href="#i-lock"/></svg>Модель работает прямо на этом компьютере через Ollama: переписка никуда не уходит, ключ не нужен. Скачивается только та модель, которую вы выбрали. «Быстро» — помещается в видеокарту, «медленно» — частично в обычную память, ответ заметно дольше.</p>
         </div>
 
         <div class="provider-box" data-provider="claude">
@@ -204,9 +242,23 @@
 
       <div class="group">
         <label class="row switch"><span>Управление компьютером</span><input type="checkbox" name="pcEnabled" /></label>
-        <label class="row switch pc-opt"><span>Доступ к файлам</span><input type="checkbox" name="pcFiles" /></label>
       </div>
-      <p class="hint with-icon"><svg><use href="#i-monitor"/></svg>По просьбе открывает программы и сайты, ставит таймеры и будильники, меняет громкость, ставит музыку на паузу, сворачивает окна. С доступом к файлам ищет и открывает файлы в ваших папках. Только эти действия, никаких других команд. Удаление (в корзину), выключение, сон и смену темы делает только после вашего «да».</p>
+      <p class="hint with-icon"><svg><use href="#i-monitor"/></svg>По просьбе открывает программы и сайты, ставит таймеры и будильники, меняет громкость, ставит музыку на паузу. Выключение, сон и смену темы делает только после вашего «да».</p>
+
+      <div class="group">
+        <label class="row switch pc-opt" title="Главный выключатель: без него ни одно действие ниже не выполняется"><span>Хозяйничать на компьютере</span><input type="checkbox" name="pcControl" /></label>
+        <label class="row switch pc-opt ctl-opt"><span>Доступ к файлам и поиск</span><input type="checkbox" name="pcFiles" /></label>
+        <label class="row switch pc-opt ctl-opt"><span>Открывать и показывать файлы и папки</span><input type="checkbox" name="pcOpen" /></label>
+        <label class="row switch pc-opt ctl-opt" title="По просьбе или в строгом режиме"><span>Сворачивать и разворачивать окна</span><input type="checkbox" name="pcMinimize" /></label>
+        <label class="row switch pc-opt ctl-opt" title="Ctrl+W в окне браузера. Вернуть вкладку — Ctrl+Shift+T"><span>Закрывать вкладки браузера</span><input type="checkbox" name="pcCloseTab" /></label>
+        <label class="row switch pc-opt ctl-opt" title="Мягко, как крестиком. Не браузер — только после вашего «да». Окна с несохранённым не закрывает"><span>Закрывать окна и браузер</span><input type="checkbox" name="pcCloseWindow" /></label>
+        <label class="row switch pc-opt ctl-opt"><span>Перемещать и переименовывать файлы</span><input type="checkbox" name="pcMove" /></label>
+        <label class="row switch pc-opt ctl-opt" title="Сначала покажет план и спросит «да»"><span>Раскладывать папки по типам</span><input type="checkbox" name="pcOrganize" /></label>
+        <label class="row switch pc-opt ctl-opt"><span>Создавать папки</span><input type="checkbox" name="pcMkdir" /></label>
+        <label class="row switch pc-opt ctl-opt" title="Только в корзину и каждый раз с вопросом «Да / Нет»"><span>Удалять файлы в корзину</span><input type="checkbox" name="pcDelete" /></label>
+        <label class="row switch pc-opt ctl-opt" title="Если договорились заняться делом, а вы полезли в YouTube или соцсети, предупредит и через 10 секунд свернёт окно или закроет вкладку"><span>Строгий режим</span><input type="checkbox" name="pcStrict" /></label>
+      </div>
+      <p class="hint with-icon"><svg><use href="#i-monitor"/></svg>Игривое управление: может закрыть вкладку, свернуть окно, разложить «Загрузки» по папкам, переместить или переименовать файл — только то, что вы разрешили выше. После каждого действия скажет, как вернуть; «верни как было» отменяет последнее. Удалять файлы так она не может, системные папки (Windows, Program Files, AppData) и папку Tasi не трогает. Строгий режим работает, только если вы с ней договорились заняться делом: сначала предупредит и посчитает до 10 — «стоп», клик по ней или возврат к делу отменяют.</p>
 
       <div class="group">
         <label class="row switch"><span>Видеть экран</span><input type="checkbox" name="seeEnabled" /></label>

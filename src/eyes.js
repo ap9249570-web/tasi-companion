@@ -116,7 +116,7 @@ function startFg() {
   const script = FG_SCRIPT.replace('[int]$args[0]', String(process.pid));
   fgChild = spawn(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('./pstypes').cacheTypes(script), 'utf16le').toString('base64')],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   );
   let buf = '';

@@ -80,7 +80,12 @@ let activeWin = null;
 
 // Активное окно Windows: персонаж может на нём сидеть и ехать вместе с ним.
 // Во весь экран (игра, фильм) — прячется, чтобы не мешать, и возвращается потом.
+let lastGeo = '';
 function onActiveWindow(info) {
+  // Заголовок окна меняется часто (вкладки браузера), а персонажу важны только место и размер окна.
+  const geo = info ? JSON.stringify([info.id, info.x, info.y, info.w, info.h, info.min, info.max, info.full]) : 'null';
+  if (geo === lastGeo) return;
+  lastGeo = geo;
   activeWin = info;
   const full = Boolean(info?.full);
   if (full && !fsHidden && win?.isVisible()) {
@@ -94,9 +99,10 @@ function onActiveWindow(info) {
   send('char:window', info);
 }
 function watchWindows() {
-  if (win && settings.characterWindows !== false) winwatch.start(onActiveWindow);
+  if (win && settings.characterWindows !== false) winwatch.watch('mascot', onActiveWindow);
   else {
-    winwatch.stop();
+    winwatch.unwatch('mascot');
+    lastGeo = '';
     activeWin = null;
     send('char:window', null);
     if (fsHidden && win && hooks.shouldShow?.()) win.showInactive();
@@ -186,7 +192,8 @@ function create(near) {
   win.once('ready-to-show', () => hooks.shouldShow?.() && win?.showInactive());
   win.on('closed', () => {
     win = null;
-    winwatch.stop();
+    winwatch.unwatch('mascot');
+    lastGeo = '';
     clicks.stop();
     clearInterval(cursorTimer);
     cursorTimer = null;
@@ -302,6 +309,8 @@ function init(h) {
   ipcMain.on('char:body', (_e, m) => {
     if (m?.state && typeof m.state === 'object') body = m.state;
     if (m?.event && EVENT_TEXT[m.event.kind]) bodyEvent(m.event.kind, { sec: Number(m.event.sec) || 0, bigger: Boolean(m.event.bigger) });
+    // Клик по ней во время предупреждения «сейчас закрою вкладку» — отмена (src/focus.js).
+    if (m?.event?.kind === 'clicked') hooks.onClicked?.();
   });
   ipcMain.on('char:menu', menu);
   // Состояние и голос приходят из окна чата и передаются персонажу.

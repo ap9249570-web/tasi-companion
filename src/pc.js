@@ -14,7 +14,7 @@ const WIN = process.platform === 'win32';
 
 function powershell(script, timeout = 15000, env = null) {
   return new Promise((resolve, reject) => {
-    const full = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = "Stop"\n' + script;
+    const full = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = "Stop"\n' + require('./pstypes').cacheTypes(script);
     const encoded = Buffer.from(full, 'utf16le').toString('base64');
     // Командная строка Windows — не больше 32 767 символов. Длинный скрипт (Telegram) туда не влезает
     // (spawn ENAMETOOLONG), поэтому он идёт через временный .ps1 (UTF-8 с BOM, иначе PowerShell 5 портит кириллицу).
@@ -435,6 +435,7 @@ async function findFiles(raw, _confirm, signal) {
   const hits = [];
   let visited = 0;
   const walk = async (dir, depth) => {
+    if (require('./pcplay').guard(dir, 'read')) return;
     if (depth > 7 || visited > 60000 || Date.now() > deadline || signal?.aborted) return;
     let entries;
     try {
@@ -446,7 +447,7 @@ async function findFiles(raw, _confirm, signal) {
       visited++;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (SKIP_DIRS.test(e.name)) continue;
+        if (SKIP_DIRS.test(e.name) || require('./pcplay').guard(full, 'read')) continue;
         if (!exts.size && words.length && words.every((w) => norm(e.name).includes(w))) hits.push({ path: full, dir: true });
         await walk(full, depth + 1);
       } else if (e.isFile()) {
@@ -517,25 +518,28 @@ async function openFile(arg) {
   const p = resolvePath(arg);
   if (!p) return { ok: false, text: `не понятно, какой файл открыть («${arg}»). Нужен полный путь, номер из поиска или название папки. Если пути нет, сначала найди файл.` };
   if (!fs.existsSync(p)) return { ok: false, text: `файла или папки ${p} нет. Можно поискать командой НАЙТИ ФАЙЛ.` };
+  const why = require('./pcplay').guard(p, 'read');
+  if (why) return { ok: false, text: why };
   const dir = fs.statSync(p).isDirectory();
-  if (!dir && RUNNABLE.test(p)) {
+  if (!dir && (RUNNABLE.test(p) || RUNNABLE.test(fs.realpathSync.native(p)))) {
     return { ok: false, text: 'это программа или скрипт, а запускать их из файлов нельзя. Программы открывай командой ПРИЛОЖЕНИЕ по названию.' };
   }
   await openPath(p);
   return { ok: true, show: path.basename(p) || p, text: `${dir ? 'открыта папка' : 'открыт файл'} ${p}.` };
 }
 
+// Только в корзину, только после «Да» и только с переключателем «Удалять файлы» (pcDelete, по умолчанию выключен).
 async function deleteFile(arg, confirm) {
   const p = resolvePath(arg);
   if (!p || !fs.existsSync(p)) return { ok: false, text: `не нашла, что удалять («${arg}»). Сначала найди файл командой НАЙТИ ФАЙЛ.` };
-  const roots = [...userRoots(), os.homedir()];
-  if (!insideHome(p) || roots.some((r) => path.relative(r, p) === '')) {
-    return { ok: false, text: `удалять можно только файлы и папки внутри папок пользователя, а не ${p}.` };
-  }
+  const why = require('./pcplay').guard(p, 'item');
+  if (why) return { ok: false, text: why };
   const dir = fs.statSync(p).isDirectory();
   const answer = await confirm(`Удалить в корзину ${dir ? 'папку' : 'файл'} «${path.basename(p)}»?`, p);
   if (!answer.yes) return declined(answer);
-  await shell.trashItem(p);
+  // С рабочего стола — персонаж несёт значок к корзине и бросает туда (src/desk.js).
+  const desk = require('./desk');
+  await desk.carry(p, desk.BIN, { drop: () => shell.trashItem(p) });
   if (lastFound.length) lastFound = lastFound.filter((h) => h.path !== p);
   return { ok: true, show: `«${path.basename(p)}» в корзине`, text: `пользователь подтвердил, ${dir ? 'папка' : 'файл'} ${p} перемещен${dir ? 'а' : ''} в корзину (оттуда можно восстановить).` };
 }
@@ -964,33 +968,47 @@ const COMMANDS = {
   ПРИЛОЖЕНИЕ: { run: openApp, label: 'Запускаю' },
   САЙТ: { run: openSite, label: 'Открываю сайт' },
   SPOTIFY: { run: spotify, label: 'Spotify' },
-  'НАЙТИ ФАЙЛ': { run: findFiles, label: 'Ищу файлы', files: true },
-  'ОТКРЫТЬ ФАЙЛ': { run: openFile, label: 'Открываю', files: true },
-  'УДАЛИТЬ ФАЙЛ': { run: deleteFile, label: 'Удаление', files: true },
+  'НАЙТИ ФАЙЛ': { run: findFiles, label: 'Ищу файлы', play: 'pcFiles' },
+  'ОТКРЫТЬ ФАЙЛ': { run: openFile, label: 'Открываю', play: 'pcOpen' },
+  'УДАЛИТЬ ФАЙЛ': { run: deleteFile, label: 'Удаление', play: 'pcDelete' },
   ТАЙМЕР: { run: addTimer, label: 'Таймер' },
   БУДИЛЬНИК: { run: addAlarm, label: 'Будильник' },
   ТАЙМЕРЫ: { run: listTimers, label: 'Таймеры', noArg: true },
   'ОТМЕНИТЬ ТАЙМЕР': { run: cancelTimer, label: 'Отменяю таймер' },
   ГРОМКОСТЬ: { run: volume, label: 'Громкость' },
   МЕДИА: { run: media, label: 'Плеер' },
-  ОКНА: { run: windows, label: 'Окна' },
+  ОКНА: { run: windows, label: 'Окна', play: 'pcMinimize' },
   ПИТАНИЕ: { run: power, label: 'Компьютер' },
   ТЕМА: { run: theme, label: 'Тема Windows' },
   // Мессенджеры в отдельном файле; require внутри, потому что messenger.js сам берёт powershell отсюда.
   'НАЙТИ КОНТАКТ': { run: (a) => require('./messenger').findContact(a), label: 'Ищу контакт' },
   НАПИСАТЬ: { run: (a, confirm) => require('./messenger').sendMessage(a, confirm), label: 'Сообщение' },
   'ПРОЧИТАТЬ ЧАТ': { run: (a) => require('./messenger').readChat(a), label: 'Читаю чат', see: true },
+  // «Хозяйничать на компьютере» (src/pcplay.js): каждая команда — только при включённом главном выключателе
+  // и своём переключателе (play — имя настройки). Разрешение проверяется ещё раз при выполнении.
+  ...require('./pcplay').COMMANDS,
 };
 
 function kinds(settings) {
   if (!settings.pcEnabled) return [];
-  return Object.keys(COMMANDS).filter((k) => (settings.pcFiles !== false || !COMMANDS[k].files) && (!COMMANDS[k].see || settings.seeEnabled));
+  const play = require('./pcplay');
+  return Object.keys(COMMANDS).filter(
+    (k) =>
+      (!COMMANDS[k].see || settings.seeEnabled) &&
+      (!COMMANDS[k].play || play.allowed(settings, COMMANDS[k].play))
+  );
 }
 
 // ctx.confirm(question, detail) → Promise<{ yes, said }>
 async function run({ kind, arg }, ctx) {
   const c = COMMANDS[kind];
   if (!c) return { ok: false, text: 'такого действия нет.' };
+  // Переключатели могли выключить, пока модель писала ответ: смотрим настройки прямо сейчас.
+  if (require('./settings').load().pcEnabled !== true) return { ok: false, text: 'Управление компьютером выключено.' };
+  if (c.play) {
+    const refusal = require('./pcplay').refusal(c.play);
+    if (refusal) return { ok: false, text: refusal };
+  }
   try {
     return await c.run(arg, ctx.confirm, ctx.signal);
   } catch (err) {
@@ -999,7 +1017,8 @@ async function run({ kind, arg }, ctx) {
 }
 
 function hint(settings) {
-  const files = settings.pcFiles !== false;
+  const play = require('./pcplay');
+  const files = play.allowed(settings, 'pcFiles');
   return [
     'Ты умеешь выполнять действия на компьютере пользователя (Windows). Как и с интернетом, напиши одну команду ' +
       'в двойных квадратных скобках и сразу остановись. Перед командой коротко скажи, что делаешь («Открываю Телеграм.»). Команды:',
@@ -1008,16 +1027,17 @@ function hint(settings) {
     '[[САЙТ: адрес]] — открыть сайт или ссылку в браузере пользователя (youtube.com, vk.com, ссылка на видео); чтобы прочитать страницу самой, есть ОТКРЫТЬ;',
     files
       ? '[[НАЙТИ ФАЙЛ: слова из имени | тип]] — найти файлы в папках пользователя (рабочий стол, документы, загрузки, картинки, музыка, видео, OneDrive). ' +
-        'Тип можно не писать, или: pdf, ворд, таблица, презентация, картинки, видео, музыка, архив, текст. Пример: [[НАЙТИ ФАЙЛ: курсовая | ворд]];\n' +
-        '[[ОТКРЫТЬ ФАЙЛ: номер из поиска, полный путь или папка]] — открыть файл в его программе или папку (загрузки, документы, рабочий стол, картинки, музыка, видео);\n' +
-        '[[УДАЛИТЬ ФАЙЛ: номер из поиска или полный путь]] — переместить в корзину (приложение спросит подтверждение);'
-      : 'Доступ к файлам выключен в настройках: искать, открывать и удалять файлы ты сейчас не можешь (включается на вкладке «ИИ»).',
+        'Тип можно не писать, или: pdf, ворд, таблица, презентация, картинки, видео, музыка, архив, текст. Пример: [[НАЙТИ ФАЙЛ: курсовая | ворд]];'
+      : '',
+    play.allowed(settings, 'pcOpen')
+      ? '[[ОТКРЫТЬ ФАЙЛ: номер из поиска, полный путь или папка]] — открыть файл в его программе или папку (загрузки, документы, рабочий стол, картинки, музыка, видео);'
+      : '',
     '[[ТАЙМЕР: 10 мин | о чём напомнить]], [[БУДИЛЬНИК: 07:30 | о чём]], [[ТАЙМЕРЫ]] — список, [[ОТМЕНИТЬ ТАЙМЕР: номер или все]];',
     '[[ГРОМКОСТЬ: 0–100, громче, тише, выключить или включить]];',
     '[[МЕДИА: пауза | продолжить | дальше | назад, и что: видео или музыка]] — нажать паузу или воспроизведение у того, что уже открыто: видео в браузере (YouTube), Spotify, плеер. ' +
       'Например, [[МЕДИА: продолжить видео]], [[МЕДИА: пауза]], [[МЕДИА: дальше музыка]]. «Включи / запусти / поставь на паузу видео», которое уже открыто, — это МЕДИА, ты это умеешь. ' +
       'Если просят включить или запустить видео без названия, это про уже открытое: сразу [[МЕДИА: продолжить видео]], не переспрашивай;',
-    '[[ОКНА: свернуть все | вернуть все | развернуть Discord | свернуть Chrome]] — свернуть все окна (показать рабочий стол), вернуть свёрнутые, развернуть и показать или свернуть окно одной программы; одной команды хватает; если нужной команды нет, скажи об этом, а не делай что-то похожее;',
+    play.allowed(settings, 'pcMinimize') && '[[ОКНА: свернуть все | вернуть все | развернуть Discord | свернуть Chrome]] — свернуть все окна (показать рабочий стол), вернуть свёрнутые, развернуть и показать или свернуть окно одной программы; одной команды хватает; если нужной команды нет, скажи об этом, а не делай что-то похожее;',
     '[[ПИТАНИЕ: заблокировать, сон, выключить, перезагрузить или отменить]];',
     '[[ТЕМА: тёмная или светлая]] — тема Windows.',
     `Результат пришлёт приложение сообщением, которое начинается со слов «${MARK}». Его пишет не пользователь. ` +
@@ -1033,17 +1053,18 @@ function hint(settings) {
       'открой поиск: [[САЙТ: https://www.youtube.com/results?search_query=название]].',
     'Говори «открыла», «включила», «готово» только после результата команды, где сказано, что действие выполнено. ' +
       'Без команды ничего на компьютере не происходит.',
-    'Удаление, выключение, сон, перезагрузку и смену темы приложение само покажет пользователю с кнопками «Да» и «Нет» и спросит; ' +
+    'Выключение, сон, перезагрузку и смену темы приложение само покажет пользователю с кнопками «Да» и «Нет» и спросит; ' +
       'ты не спрашивай отдельно, просто скажи, что собираешься сделать, и дай команду. Если пользователь отказался — ничего не делай.',
     'Выполняй действие, только когда пользователь явно просит. Если не уверена, что он имел в виду (например, нашлось несколько файлов), ' +
       'спроси. Если не нашла или не получилось — честно так и скажи. Не выдумывай, что сделала то, чего в результате нет.',
     require('./messenger').hint(settings),
+    require('./pcplay').hint(settings),
     'Других действий нет: ты не можешь выполнять произвольные команды, печатать в других программах (кроме сообщений в Telegram и Discord), ' +
       'отправлять письма или менять другие настройки. Если просят такое, скажи, что пока не умеешь; можешь предложить открыть нужную программу, ' +
       'но не открывай её, пока пользователь не согласится.',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 const MARK = '(Результат действия на компьютере';
 
-module.exports = { COMMANDS, kinds, run, hint, MARK, powershell, initTimers, parseDuration, parseFileQuery, listApps, findApp, queryVariants, RUNNABLE, fmtDuration };
+module.exports = { COMMANDS, kinds, run, hint, MARK, powershell, initTimers, parseDuration, parseFileQuery, listApps, findApp, queryVariants, RUNNABLE, fmtDuration, resolvePath, insideHome, norm, knownDir, fmtSize, declined };

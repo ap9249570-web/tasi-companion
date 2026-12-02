@@ -183,8 +183,14 @@ function visionPrompt(question, settings, active, brief = false) {
     .join('\n');
 }
 
+// Со своей моделью (Ollama) на снимок по просьбе смотрит облако, если есть его ключ: NVIDIA, иначе Claude.
+function visionProvider(settings) {
+  if (settings.provider !== 'local') return settings.provider;
+  return settings.nvidiaKey ? 'nvidia' : 'claude';
+}
+
 async function describe(settings, jpeg, prompt, signal) {
-  if (settings.provider !== 'nvidia') {
+  if (visionProvider(settings) !== 'nvidia') {
     const apiKey = settings.apiKey || process.env.ANTHROPIC_API_KEY;
     if (!apiKey) throw new Error('нет ключа Anthropic');
     const client = new Anthropic({ apiKey });
@@ -421,7 +427,7 @@ async function hearRecent(sec) {
 // ---------- для постоянных глаз (src/eyes.js), когда своей модели нет ----------
 
 function cloudReady(settings) {
-  return settings.provider === 'nvidia' ? Boolean(settings.nvidiaKey) : Boolean(settings.apiKey || process.env.ANTHROPIC_API_KEY);
+  return visionProvider(settings) === 'nvidia' ? Boolean(settings.nvidiaKey) : Boolean(settings.apiKey || process.env.ANTHROPIC_API_KEY);
 }
 
 // Короткое описание готового кадра облачной моделью.

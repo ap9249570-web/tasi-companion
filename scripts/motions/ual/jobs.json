@@ -21,4 +21,13 @@
  ["roll","ual1","Roll"],
  ["crouch","ual1","Crouch_Idle_Loop",{"loop":true}],
  ["sitIdle","ual1","Sitting_Idle_Loop",{"loop":true}],
- ["jumpLoop","ual1","Jump_Loop",{"loop":true}]]
+ ["jumpLoop","ual1","Jump_Loop",{"loop":true}],
+ ["carry","ual2","Walk_Carry_Loop",{"loop":true}],
+ ["throw","ual2","OverhandThrow"],
+ ["fiddle","ual1","Fixing_Kneeling"],
+ ["open","ual2","Chest_Open"],
+ ["lantern","ual2","Idle_Lantern_Loop",{"loop":true}],
+ ["water","ual2","Farm_Watering"],
+ ["plant","ual2","Farm_PlantSeed"],
+ ["hover","ual1","Spell_Simple_Idle_Loop",{"loop":true}],
+ ["harvest","ual2","Farm_Harvest"]]

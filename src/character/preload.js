@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('tasiChar', {
   openChat: () => ipcRenderer.send('char:open'),
   menu: () => ipcRenderer.send('char:menu'),
   body: (m) => ipcRenderer.send('char:body', m),
+  chore: (m) => ipcRenderer.send('char:chore', m), // шаг спектакля: grab | drop | hit | done | skip
   onConfig: on('char:config'),
   onCursor: on('char:cursor'),
   onClick: on('char:click'),
@@ -20,4 +21,6 @@ contextBridge.exposeInMainWorld('tasiChar', {
   onSay: on('char:say'),
   onWindow: on('char:window'),
   onAct: on('char:act'),
+  onAttention: on('char:attention'), // строгий режим: подойти к окну, пожурить, «нажать»
+  onChore: on('char:chore'), // подлететь к значку или окну и сделать дело руками (src/desk.js)
 });

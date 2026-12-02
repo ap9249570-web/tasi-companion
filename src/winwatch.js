@@ -6,6 +6,8 @@ const { screen } = require('electron');
 
 const SCRIPT = `
 $ErrorActionPreference = 'SilentlyContinue'
+# Заголовки окон бывают по-русски: без UTF-8 вместо букв приходят «?».
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -24,6 +26,28 @@ public static class TasiWin {
   [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
   [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] public static extern int DwmRect(IntPtr h, int a, out RECT r, int size);
   [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] public static extern int DwmInt(IntPtr h, int a, out int v, int size);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+
+  // Строка для JSON: кавычки, обратная косая и управляющие символы экранируются (коды вместо литералов,
+  // чтобы не путаться в экранировании внутри JavaScript-строки).
+  static string Esc(string s) {
+    var b = new StringBuilder();
+    foreach (char c in s) {
+      if (c == (char)34 || c == (char)92) { b.Append((char)92); b.Append(c); }
+      else if (c < (char)32) { b.Append((char)92); b.Append('u'); b.Append(((int)c).ToString("x4")); }
+      else b.Append(c);
+    }
+    return b.ToString();
+  }
+  static System.Collections.Generic.Dictionary<uint, string> names = new System.Collections.Generic.Dictionary<uint, string>();
+  static string Proc(uint pid) {
+    string n;
+    if (names.TryGetValue(pid, out n)) return n;
+    try { n = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { n = ""; }
+    if (names.Count > 500) names.Clear();
+    names[pid] = n;
+    return n;
+  }
 
   public static string Info() {
     IntPtr h = GetForegroundWindow();
@@ -38,7 +62,9 @@ public static class TasiWin {
     GetMonitorInfo(MonitorFromWindow(h, 2), ref mi);
     RECT m = mi.rcMonitor;
     bool full = !IsIconic(h) && r.L <= m.L && r.T <= m.T && r.R >= m.R && r.B >= m.B;
+    StringBuilder title = new StringBuilder(512); GetWindowText(h, title, 512);
     return "{\\"id\\":" + h.ToInt64() + ",\\"pid\\":" + pid + ",\\"cls\\":\\"" + cls.ToString().Replace("\\\\", "").Replace("\\"", "") + "\\"" +
+      ",\\"title\\":\\"" + Esc(title.ToString()) + "\\",\\"proc\\":\\"" + Esc(Proc(pid)) + "\\"" +
       ",\\"x\\":" + r.L + ",\\"y\\":" + r.T + ",\\"w\\":" + (r.R - r.L) + ",\\"h\\":" + (r.B - r.T) +
       ",\\"min\\":" + (IsIconic(h) ? "true" : "false") + ",\\"max\\":" + (IsZoomed(h) ? "true" : "false") +
       ",\\"full\\":" + (full ? "true" : "false") + ",\\"cloaked\\":" + (cloaked != 0 ? "true" : "false") + "}";
@@ -64,31 +90,57 @@ const SHELL = /^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd|NotifyIcon
 
 let child = null;
 let buffer = '';
+// Кто слушает: персонаж (залезает на окна) и строгий режим (src/focus.js). Процесс PowerShell один на всех.
+const listeners = new Map();
+let latest = null; // последнее активное окно (не Tasi), для тех, кто подписался позже
 
-// onChange(info): info = { id, x, y, w, h, min, max, full } в точках Electron, или null — активно что-то
+// fn(info): info = { id, pid, title, proc, x, y, w, h, min, max, full } в точках Electron, или null — активно что-то
 // системное (рабочий стол, панель задач). Окна самого Tasi пропускаются: клик по чату не считается.
-function start(onChange) {
+function watch(key, fn) {
+  listeners.set(key, fn);
+  spawnChild();
+}
+
+function unwatch(key) {
+  listeners.delete(key);
+  if (!listeners.size) kill();
+}
+
+function spawnChild() {
   if (process.platform !== 'win32' || child) return;
   // -EncodedCommand не даёт передать аргументы, поэтому номер процесса подставляем в сам текст.
   const script = SCRIPT.replace('[int]$args[0]', String(process.pid));
   child = spawn(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('./pstypes').cacheTypes(script), 'utf16le').toString('base64')],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   );
+  const watcher = child;
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
+    if (child !== watcher) return;
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop();
-    for (const line of lines) handle(line.trim(), onChange);
+    for (const line of lines) handle(line.trim(), dispatch);
   });
   child.on('exit', () => {
-    child = null;
+    if (child === watcher) child = null;
   });
   child.on('error', () => {
-    child = null; // PowerShell нет или запрещён — персонаж просто живёт на панели задач
+    if (child === watcher) child = null; // PowerShell нет или запрещён — персонаж просто живёт на панели задач
   });
+}
+
+function dispatch(info) {
+  latest = info;
+  for (const fn of listeners.values()) {
+    try {
+      fn(info);
+    } catch (err) {
+      console.warn('winwatch:', err?.message || err);
+    }
+  }
 }
 
 function handle(line, onChange) {
@@ -102,12 +154,24 @@ function handle(line, onChange) {
   if (!info || info.cloaked || SHELL.test(info.cls)) return onChange(null);
   if (info.pid === process.pid) return; // своё окно (чат) — ничего не меняем
   const r = screen.screenToDipRect(null, { x: info.x, y: info.y, width: info.w, height: info.h });
-  onChange({ id: info.id, x: r.x, y: r.y, w: r.width, h: r.height, min: info.min, max: info.max, full: info.full });
+  onChange({
+    id: info.id, pid: info.pid, title: info.title || '', proc: info.proc || '',
+    x: r.x, y: r.y, w: r.width, h: r.height, min: info.min, max: info.max, full: info.full,
+  });
 }
 
-function stop() {
+function kill() {
   if (child) child.kill();
   child = null;
+  latest = null;
+  buffer = '';
 }
 
-module.exports = { start, stop, handle };
+// Старый вызов (один слушатель) и выход из приложения: stop() гасит всё.
+const start = (fn) => watch('default', fn);
+function stop() {
+  listeners.clear();
+  kill();
+}
+
+module.exports = { start, stop, watch, unwatch, handle, latest: () => latest };

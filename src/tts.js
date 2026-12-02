@@ -242,6 +242,19 @@ async function stream(text, voiceId, rate, opts, onChunk, signal) {
   }
 }
 
+// Свои голоса синтезируют по одной фразе за раз. Раньше все фразы ответа считались одновременно и
+// делили процессор между собой и с распознаванием речи. Теперь фразу, которую отменили, пока она ждала
+// очереди (компаньона перебили), не синтезируем вовсе, и процессор свободен для новой фразы человека.
+let localQueue = Promise.resolve();
+function generate(engine, args, signal) {
+  const run = localQueue.then(() => {
+    if (signal?.aborted) throw Object.assign(new Error('озвучка отменена'), { name: 'AbortError' });
+    return engine.generateAsync(args);
+  });
+  localQueue = run.catch(() => {});
+  return run;
+}
+
 async function synthesizeNow(text, voiceId, rate = 1, opts = {}) {
   let warning;
   if (voiceId === FISH.id) {
@@ -270,7 +283,7 @@ async function synthesizeNow(text, voiceId, rate = 1, opts = {}) {
   const pitch = voiceById(voiceId).pitch || 1;
   const speed = Math.min(2, Math.max(0.5, Number(rate) || 1)) / pitch;
   // В Electron внешние буферы памяти запрещены, поэтому просим копию данных.
-  const audio = await engine.generateAsync({ text, sid: 0, speed, enableExternalBuffer: false });
+  const audio = await generate(engine, { text, sid: 0, speed, enableExternalBuffer: false }, opts.signal);
   // Светлана тоже не ответила: в подсказке называем голос, которым говорим на самом деле.
   if (warning) warning = warning.replace('Светланой', 'Ириной');
   return { samples: audio.samples, sampleRate: Math.round(audio.sampleRate * pitch), warning };

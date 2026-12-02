@@ -34,7 +34,8 @@
   можно использовать и изменять с указанием автора, **но не в коммерческих целях**.
   Изменено: перенос на скелет VRM, ходьба вырезана в один цикл, повторы в жестах укорочены.
 - Жесты с пальцами (`talk` — говорит и жестикулирует, `folded` — руки скрещены, `dance`, `nod`, `no`, `magic`,
-  `punch`, `bonk`, `drink`, `call` — ладонь к уху, `press` — нажимает кнопку) — из
+  `punch`, `bonk`, `drink`, `call` — ладонь к уху, `press` — нажимает кнопку) и занятия с предметами
+  (`throw`, `open`, `lantern`, `water`, `pickup`, `harvest`, `phone`) — из
   [Universal Animation Library 1 и 2](https://quaternius.com/packs/universalanimationlibrary.html) от Quaternius,
   лицензия [CC0](https://creativecommons.org/publicdomain/zero/1.0/). Изменено: перенос на скелет VRM,
   танец повторён 4 раза, заклинание собрано из трёх частей.

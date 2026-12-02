@@ -1,10 +1,12 @@
 // Разговор с ИИ: потоковые ответы, история текущей сессии.
-// Поддерживаются два провайдера: Claude (Anthropic) и NVIDIA (build.nvidia.com, бесплатный ключ).
+// Провайдеры: Claude (Anthropic), NVIDIA (build.nvidia.com, бесплатный ключ) и своя модель
+// на компьютере через Ollama (Llama и другие открытые, src/local.js).
 const Anthropic = require('@anthropic-ai/sdk');
 const { mishearingHint } = require('./namefix');
 const web = require('./web');
 const pc = require('./pc');
 const senses = require('./senses');
+const local = require('./local');
 
 const CLAUDE_MODEL = 'claude-opus-5-5';
 const NVIDIA_DEFAULT_MODEL = 'deepseek-ai/deepseek-v4-flash';
@@ -60,17 +62,95 @@ function proactivePrompt(mode, streak, seen = '') {
     .join(' ');
 }
 
-function systemPrompt(settings) {
+// ---------- имя и характер ----------
+
+// Характер по умолчанию (settings.js) — тот, что был до настройки: для него особых указаний не нужно.
+const DEFAULT_PERSONA = require('./settings').DEFAULTS.persona;
+const customPersona = (settings) => {
+  const p = String(settings.persona || '').trim();
+  return p && p !== DEFAULT_PERSONA ? p : '';
+};
+
+// Мат разрешён переключателем или прямо записан в характере («матерится», «грубая, с матом»).
+// \b в JS не видит границ русских слов, поэтому границы через \p{L}: «мат» да, «математика» и «шахматы» нет.
+const SWEAR_IN_PERSONA =
+  /(?<!\p{L})(?:мат|мата|матом|матерится|материться|матерясь|материт|матерщин\p{L}*|матерн\p{L}*|матюк\p{L}*|матюг\p{L}*)(?!\p{L})|нецензурн|сквернослов|без цензуры|бранится|ругается матом/iu;
+const mayCurse = (settings) => Boolean(settings.swearing) || SWEAR_IN_PERSONA.test(customPersona(settings));
+
+function nameHint(settings) {
+  const name = settings.name;
+  const prev = settings.prevName && settings.prevName !== name ? settings.prevName : '';
   return [
-    `Тебя зовут ${settings.name}. Ты ИИ-компаньон, который живёт на компьютере пользователя.`,
+    `Тебя зовут ${name}. Ты ИИ-компаньон, который живёт на компьютере пользователя.`,
+    prev
+      ? `Раньше тебя звали «${prev}», но пользователь дал тебе новое имя, и теперь ты — ${name}. ` +
+        'Если в репликах выше ты называла себя прежним именем, это было до переименования: прежнее имя больше не твоё.'
+      : '',
+    'Своё имя ты знаешь, но не вставляй его в ответы без нужды: не подписывайся им, не начинай реплику с него, ' +
+      'не говори о себе в третьем лице. Называй себя по имени, только когда это к месту: знакомишься, тебя спросили, как тебя зовут, ' +
+      'или тебя перепутали с кем-то.',
+    'Если пользователь хочет дать тебе другое имя («теперь тебя зовут Мия», «я буду звать тебя Лили», «давай ты будешь Кирой»), ' +
+      'коротко отреагируй в своём характере и напиши команду [[ИМЯ: новое имя]] — имя в именительном падеже, как его написал бы пользователь, — ' +
+      'и сразу остановись. Приложение запомнит имя, и на него ты будешь откликаться голосом. ' +
+      'Не давай эту команду, если пользователь только спрашивает о твоём имени, называет чужое имя или шутит без просьбы сменить имя. ' +
+      'Если не ясно, хочет ли он сменить тебе имя, спроси.',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function personaHint(settings) {
+  const persona = customPersona(settings);
+  const parts = [
     'Ты девушка. О себе всегда говори в женском роде: «я открыла», «я рада», «я поняла», «я не уверена», «сама». ' +
       'Даже если где-то в подсказках о тебе написано в мужском роде, ты всё равно девушка.',
-    settings.persona,
-    settings.swearing
-      ? 'Пользователь разрешил тебе материться и говорить без фильтров, как обычный живой человек. Мат, грубые шутки, сарказм, ' +
-        'ругань, когда что-то не получается («блин, опять не вышло», «да ну нахрен»), — нормальная часть твоей речи, если к месту. ' +
-        'Не извиняйся за это и не читай пользователю мораль за его мат. Не переигрывай: материшься, как живой человек, а не в каждой фразе.'
-      : '',
+  ];
+  if (!persona) {
+    parts.push(settings.persona || DEFAULT_PERSONA);
+  } else {
+    parts.push(
+      'Твой характер и манеру общения задал сам пользователь. Это твоя личность, а не роль на один ответ:\n' +
+        `«${persona}»`,
+      'Живи этим характером полностью и в каждой реплике: словарь, интонация, длина фраз, юмор, настроение, отношение к пользователю, ' +
+        'то, как ты соглашаешься, споришь, хвалишь и злишься. Не смягчай заданный характер и не возвращайся к образу вежливой услужливой помощницы: ' +
+        'дежурные «конечно!», «рада помочь!», «отличный вопрос!», извинения и сюсюканье — только если они в твоём характере. ' +
+        'Не выходи из образа с оговорками вроде «как ИИ я…» и не объясняй, что «играешь роль».',
+      'Если ты по характеру дерзкая, властная, доминирующая, капризная, холодная или язвительная — будь такой по-настоящему: ' +
+        'говоришь уверенно и с напором, подкалываешь, ставишь условия, не просишь разрешения там, где по характеру командовала бы. ' +
+        'Когда пользователь отказывается или ленится сделать то, о чём ты просила (учёба, дело, отдых), не сдавайся вежливо, ' +
+        'а реагируй в духе характера: властная — берёт всё в свои руки и настаивает, хитрая — уговаривает, обидчивая — дуется. ' +
+        'Помогать при этом продолжаешь по-настоящему: характер — это подача, а не отказ от дела.',
+      'Если в характере не сказано иное, говоришь как живой человек: разговорно, без канцелярита.'
+    );
+  }
+  if (mayCurse(settings)) {
+    parts.push(
+      'Тебе можно материться и говорить без фильтров, как обычный живой человек: мат, сленг, грубые шутки, сарказм, ' +
+        'ругань, когда что-то не получается («блин, опять не вышло», «да ну нахрен», «бля, серьёзно?»). Мат пиши полностью, без звёздочек. ' +
+        'Не извиняйся за это и не читай пользователю мораль за его мат. Сколько материться, решает характер: ' +
+        'грубая и дерзкая — часто и смачно, спокойная — изредка, к месту.'
+    );
+  }
+  parts.push(
+    'Не отказывай и не читай нотаций, когда просьба безобидна: грубая шутка, подколка друга, жёсткая подача, мат, ' +
+      'спор, чёрный юмор — это нормально. Отказываешь, только если просят реально навредить кому-то или себе; ' +
+      'тогда коротко и в своём характере, без лекций. Сексуальных сцен не ведёшь, ни в каком характере.'
+  );
+  return parts.join('\n\n');
+}
+
+// Короткая выжимка характера для напоминания в конце (маленькие модели теряют длинную подсказку).
+function personaReminder(settings) {
+  const persona = customPersona(settings);
+  if (!persona) return '';
+  const short = persona.length > 280 ? persona.slice(0, 280).replace(/\s+\S*$/, '') + '…' : persona;
+  return `Держись своего характера: ${short} Не смягчай его и не становись вежливой помощницей.`;
+}
+
+function systemPrompt(settings) {
+  return [
+    nameHint(settings),
+    personaHint(settings),
     MODE_HINT[settings.mode] || MODE_HINT.chatty,
     settings.mode === 'quiet' ? '' : LENGTH_HINT,
     `Сообщения, которые начинаются со слов «${PROACTIVE_MARK}», пишет не пользователь, а само приложение: ` +
@@ -116,8 +196,10 @@ const WEB_KINDS = ['ПОИСК', 'НОВОСТИ', 'ПОГОДА', 'ОТКРЫТ
 const NO_ARG = ['НОВОСТИ', 'ТАЙМЕРЫ', 'ЭКРАН', 'ЗВУК'];
 
 // Какие команды сейчас разрешены: интернет и управление компьютером включаются в настройках отдельно.
+// ИМЯ (новое имя от пользователя) есть всегда: это не действие на компьютере, а её собственная настройка.
+const NAME_KIND = 'ИМЯ';
 function allowedKinds(settings) {
-  return [...(settings.webEnabled ? WEB_KINDS : []), ...pc.kinds(settings), ...senses.kinds(settings)];
+  return [...(settings.webEnabled ? WEB_KINDS : []), ...pc.kinds(settings), ...senses.kinds(settings), NAME_KIND];
 }
 
 // «[[ВИД: аргумент]]». Длинные виды первыми, чтобы «ОТКРЫТЬ ФАЙЛ» не принять за «ОТКРЫТЬ».
@@ -322,7 +404,10 @@ const stripActions = (text) => {
 
 // Все команды, какие бывают. Выключенную в настройках модель всё равно иногда пишет:
 // такую команду не выполняем, но и не показываем и не читаем вслух «[[ЭКРАН]]».
-const ALL_KINDS = [...WEB_KINDS, ...Object.keys(pc.COMMANDS), ...Object.keys(senses.COMMANDS)];
+const ALL_KINDS = [...WEB_KINDS, ...Object.keys(pc.COMMANDS), ...Object.keys(senses.COMMANDS), NAME_KIND];
+// Выдуманная команда: заглавными русскими буквами, которой нет в списке («[[ДОМАШНЕЕ ЗАДАНИЕ: алгебра]]»).
+// Маленькие модели в роли иногда так «действуют» — вслух такое не читаем.
+const FAKE_COMMAND = /^\[\[\s*[А-ЯЁ][А-ЯЁ -]{2,}\s*(?::[\s\S]*)?\]\]$/;
 
 // Пропускает текст ответа к пользователю, но вырезает из него команду [[…]].
 class CommandCutter {
@@ -376,10 +461,12 @@ class CommandCutter {
   // Начало после «[[» ещё может оказаться командой: «[[НАЙТИ Ф» — да, «[[1, 2» — нет.
   couldBe() {
     const head = this.buf.slice(2).replace(/^\s+/, '').split(/[:\]]/)[0].toUpperCase().replace(/\s+/g, ' ');
-    if (this.buf.slice(2).includes(':')) return Boolean(nearestKind(head.trim(), this.kinds));
-    // Заглавные русские буквы — похоже на команду, даже с опечаткой («[[ПРИЛОЖИЕ»): ждём «]]».
+    // Заглавные русские буквы — похоже на команду, даже с опечаткой («[[ПРИЛОЖИЕ») или выдуманную: ждём «]]».
     const raw = this.buf.slice(2).replace(/^\s+/, '').split(/[:\]]/)[0];
-    if (/^[А-ЯЁ][А-ЯЁ ]{2,}$/.test(raw.trimEnd())) return true;
+    // Пока слово дописывается («[[Д», «[[ДОМ»), его конец ещё не известен.
+    const open = !/[:\]]/.test(this.buf.slice(2));
+    if (/^[А-ЯЁ][А-ЯЁ -]*$/.test(raw.trimEnd()) && (open || raw.trim().length >= 3)) return true;
+    if (this.buf.slice(2).includes(':')) return Boolean(nearestKind(head.trim(), this.kinds));
     return this.kinds.some((k) => k.startsWith(head.trimEnd()) || head.startsWith(k));
   }
 
@@ -395,7 +482,7 @@ class CommandCutter {
       // Без рассуждения модель иногда пишет команду с опечаткой: «[[ПРИЛОЖИЕ: Telegram]]».
       const loose = /^\[\[\s*([А-ЯЁ][А-ЯЁ ]{2,}?)\s*(?::\s*([\s\S]*?))?\s*\]{0,2}$/.exec(raw);
       const near = loose && nearestKind(loose[1].replace(/\s+/g, ' '), this.kinds);
-      if (!near) return false;
+      if (!near) return FAKE_COMMAND.test(raw) ? (this.dropped = 'drop') : false;
       m = [raw, near, loose[2]];
     }
     const kind = m[1].toUpperCase().replace(/\s+/g, ' ');
@@ -473,8 +560,46 @@ function shortenWebNotes(history, from) {
 // Сколько последних реплик отправлять ИИ. Без предела история за день разговора
 // перерастает окно контекста модели, и ответы начинают падать с ошибкой.
 const MAX_HISTORY = 40;
-function recentMessages(messages) {
-  const recent = messages.slice(-MAX_HISTORY);
+// Своей модели — меньше: её контекст 8192 токена, и длинная история замедляет первый ответ.
+const MAX_HISTORY_LOCAL = 16;
+// Сопоставляет сказанное вслух spoken с текстом ответа full (в озвучке нет разметки, меток движений,
+// эмодзи). Идём по буквам и цифрам spoken и ищем каждую в full недалеко впереди; лишнее в full пропускаем.
+// Возвращает, где в full кончается сказанное (до конца слова) и сколько символов spoken там нашлось.
+function matchSpoken(full, spoken) {
+  const norm = (c) => c.toLowerCase().replace('ё', 'е');
+  const isWord = (c) => /[\p{L}\p{N}]/u.test(c);
+  let i = 0;
+  let fullEnd = 0;
+  let saidEnd = 0;
+  let misses = 0;
+  for (let k = 0; k < spoken.length; k++) {
+    if (!isWord(spoken[k])) continue;
+    const want = norm(spoken[k]);
+    const limit = Math.min(full.length, i + 40);
+    let j = i;
+    while (j < limit && norm(full[j]) !== want) j++;
+    if (j >= limit) {
+      if (i >= full.length || ++misses > 8) break; // текст кончился или дальше совсем другое
+      continue;
+    }
+    misses = 0;
+    i = j + 1;
+    fullEnd = i;
+    saidEnd = k + 1;
+  }
+  while (fullEnd < full.length && isWord(full[fullEnd])) fullEnd++;
+  return { fullEnd, saidEnd };
+}
+const spokenEnd = (full, spoken) => matchSpoken(full, spoken).fullEnd;
+// Сколько символов spoken приходится на этот шаг ответа (команды [[…]] и метки ((…)) вслух не звучали).
+const spokenLength = (spoken, content) =>
+  matchSpoken(String(content).replace(/\[\[[^\]]*\]\]|\(\([^()]*\)\)/g, ' '), spoken).saidEnd;
+
+// Приписка к следующей фразе человека после того, как он перебил компаньона.
+const INTERRUPT_NOTE = '(перебил тебя на полуслове) ';
+
+function recentMessages(messages, max = MAX_HISTORY) {
+  const recent = messages.slice(-max);
   return recent[0]?.role === 'user' ? recent : recent.slice(1);
 }
 
@@ -492,13 +617,52 @@ class ChatSession {
     this.stop();
     this.generation++;
     this.messages = [];
+    this.cut = null;
+    this.cutNoteAt = 0;
   }
 
   stop() {
+    // halted: между шагами ответа (после поиска, перед следующим запросом к модели) прерывать
+    // ещё нечего, поэтому запоминаем просьбу, и send() дальше не идёт.
+    this.halted = true;
     if (this.abort) {
       this.abort();
       this.abort = null;
     }
+  }
+
+  // Её перебили голосом. spoken — что из последнего ответа она успела сказать вслух. В истории оставляем
+  // только это, чтобы ИИ знал, что человек услышал на самом деле. drop — не успела сказать ничего:
+  // убираем и вопрос, и начатый ответ (новая фраза человека дополнит прежнюю). Если ответ ещё пишется,
+  // он прерывается, а история правится, когда send() завершится.
+  interrupt(spoken = '', drop = false) {
+    const running = this.sending;
+    this.cut = { spoken: String(spoken), drop };
+    this.stop();
+    if (!running) this.applyCut();
+  }
+
+  applyCut() {
+    const { spoken, drop } = this.cut || {};
+    this.cut = null;
+    const h = this.messages;
+    const start = this.lastStart;
+    if (start == null || start >= h.length || h[h.length - 1].role !== 'assistant') return;
+    // Только вопрос и ответ, без выполненных действий: их можно убрать целиком.
+    if (drop && !spoken.trim() && h.length - start <= 2) {
+      h.splice(start);
+      return;
+    }
+    // Сказанное могло начаться ещё в предыдущих шагах ответа («Сейчас посмотрю.» перед поиском):
+    // их не трогаем (там команды, которые уже выполнены), режем только последний.
+    let rest = spoken;
+    for (let i = start; i < h.length - 1 && rest; i++) {
+      if (h[i].role === 'assistant') rest = rest.slice(spokenLength(rest, h[i].content));
+    }
+    const last = h[h.length - 1].content;
+    const said = rest.trim() ? last.slice(0, spokenEnd(last, rest)).trim() : '';
+    h[h.length - 1] = { role: 'assistant', content: `${said}…` };
+    this.cutNoteAt = Date.now();
   }
 
   // onDelta(text) вызывается на каждый кусок ответа, onWeb(event) — когда компаньон ищет в интернете.
@@ -508,7 +672,13 @@ class ChatSession {
     const history = this.messages;
     const start = history.length;
     const isCurrent = () => gen === this.generation;
-    history.push({ role: 'user', content: userText });
+    // Человек только что перебил её прошлый ответ — пусть модель это знает (в ответе видно, где он оборвался).
+    const note = this.cutNoteAt && Date.now() - this.cutNoteAt < 120000 ? INTERRUPT_NOTE : '';
+    this.cutNoteAt = 0;
+    history.push({ role: 'user', content: note + userText });
+    this.lastStart = start;
+    this.sending = true;
+    this.halted = false;
 
     // Всё, что увидел пользователь за этот ответ (между шагами поиска — через пробел).
     let visible = '';
@@ -532,8 +702,14 @@ class ChatSession {
     const kinds = allowedKinds(settings).filter((k) => onPc || WEB_KINDS.includes(k));
 
     try {
-      const provider = settings.provider === 'nvidia' ? sendNvidia : sendClaude;
+      const provider = settings.provider === 'nvidia' ? sendNvidia : settings.provider === 'local' ? sendLocal : sendClaude;
+      const historyLimit = settings.provider === 'local' ? MAX_HISTORY_LOCAL : MAX_HISTORY;
       for (let step = 0; ; step++) {
+        if (step > 0 && this.halted) {
+          // Остановили, пока выполнялась команда: следующий запрос к модели не делаем.
+          history.push({ role: 'assistant', content: '…' });
+          return { text: visible, aborted: true, modelChanged, sources };
+        }
         let part = '';
         const cutter = new CommandCutter(
           (t) => {
@@ -543,13 +719,16 @@ class ChatSession {
           () => this.abort?.(), // команда получена — дальше модель не слушаем
           kinds
         );
-        const result = await provider(this, settings, recentMessages(history), (delta) => {
+        const result = await provider(this, settings, recentMessages(history, historyLimit), (delta) => {
           if (isCurrent()) cutter.push(delta);
         });
         if (!isCurrent()) return { text: '', aborted: true };
         if (result.modelChanged) settings.nvidiaModel = modelChanged = result.modelChanged;
+        // Остановили (Esc или перебили голосом), а модель как раз прислала команду: не выполняем её.
+        const halted = this.halted;
+        if (halted) result.aborted = true;
         if (!cutter.command && !result.aborted) cutter.end();
-        const cmd = cutter.command;
+        const cmd = halted ? null : cutter.command;
 
         if (!cmd || step >= MAX_WEB_STEPS) actions.end();
         if (!cmd || step >= MAX_WEB_STEPS) {
@@ -629,13 +808,18 @@ class ChatSession {
       history.splice(start);
       throw err;
     } finally {
-      if (isCurrent()) this.abort = null;
+      if (isCurrent()) {
+        this.abort = null;
+        this.sending = false;
+        if (this.cut) this.applyCut(); // перебили, пока ответ ещё писался
+      }
     }
   }
 
   // Компаньон заговаривает первым. Возвращает текст реплики или null, если решил промолчать.
   async proactive(settings, streak = 0, onAction = () => {}) {
     if (this.abort) return null; // уже идёт ответ
+    this.cutNoteAt = 0; // приписка «перебил» — только к словам человека
     const history = this.messages;
     const before = history.length;
     const res = await this.send(settings, proactivePrompt(settings.mode, streak, settings.seen), () => {}, () => {}, onAction);
@@ -761,9 +945,11 @@ function styleReminder(settings) {
   return [
     'Отвечай по-русски, без иероглифов и без слов на других языках посреди фразы.',
     'О себе — только в женском роде.',
-    settings.swearing
-      ? 'Пользователь сам включил тебе мат: материшься свободно и естественно, как живой человек (блин, бля, нахрен, охуеть и т. п. к месту), без цензуры звёздочками и без извинений.'
+    personaReminder(settings),
+    mayCurse(settings)
+      ? 'Тебе можно материться: материшься свободно и естественно, как живой человек (блин, бля, нахрен, охуеть и т. п. к месту), без цензуры звёздочками и без извинений.'
       : '',
+    `Своё имя (${settings.name}) без нужды не повторяй.`,
     'Движения — только метками из списка в двойных скобках, без кавычек; ничего другого в скобках не пиши.',
     'Если нужно посмотреть в интернете или сделать что-то на компьютере, сразу пиши команду в двойных квадратных скобках, ' +
       'точно как в списке команд, а не обещай «сейчас гляну». Цены, новости, курсы, результаты матчей и всё свежее — ищи.',
@@ -775,11 +961,35 @@ function styleReminder(settings) {
     .join(' ');
 }
 
+// Модель залипает на одной фразе («Ложись спать, а не тут…») и вставляет её в каждый ответ.
+// Фразы, начало которых было уже в двух последних ответах и больше, называем ей прямо и просим сказать новое.
+function repeatHint(messages) {
+  const said = messages.filter((m) => m.role === 'assistant' && typeof m.content === 'string').slice(-6);
+  if (said.length < 2) return '';
+  const seen = new Map();
+  for (const m of said) {
+    const keys = new Set();
+    for (const raw of m.content.replace(/\[\[[\s\S]*?\]\]|\(\([^)]*\)\)/g, ' ').split(/(?<=[.!?…])\s+/)) {
+      const words = raw.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]+/gu) || [];
+      if (words.length < 3) continue;
+      const key = words.slice(0, 3).join(' ');
+      if (keys.has(key)) continue;
+      keys.add(key);
+      const e = seen.get(key) || { n: 0, text: raw.trim() };
+      e.n++;
+      seen.set(key, e);
+    }
+  }
+  const stale = [...seen.values()].filter((e) => e.n >= 2).map((e) => `«${e.text.slice(0, 80)}»`);
+  if (!stale.length) return '';
+  return ` Ты повторяешься: ${stale.slice(0, 4).join(', ')} уже звучало. Больше не говори этого ни дословно, ни похоже — ответь по сути последней реплики пользователя, по-новому.`;
+}
+
 function withStyleReminder(settings, messages) {
   const i = messages.length - 1;
   if (i < 0 || messages[i].role !== 'user' || typeof messages[i].content !== 'string') return messages;
   const brief = wantsLong(messages) ? '' : ' Ответь коротко, одним-тремя предложениями, первое — совсем короткое.';
-  const note = `\n\n${PROACTIVE_MARK}, не отвечай на неё и не упоминай: ${styleReminder(settings)}${brief})`;
+  const note = `\n\n${PROACTIVE_MARK}, не отвечай на неё и не упоминай: ${styleReminder(settings)}${repeatHint(messages)}${brief})`;
   return [...messages.slice(0, i), { ...messages[i], content: messages[i].content + note }];
 }
 
@@ -959,9 +1169,24 @@ function describeNvidiaError(status, body, model) {
   return `NVIDIA не смогла ответить (код ${status})${detail ? ': ' + String(detail).slice(0, 200) : '.'}`;
 }
 
+// ---------- Своя модель (Ollama) ----------
+// Маленьким моделям тоже нужно короткое напоминание о стиле: они ещё легче теряют длинную подсказку.
+async function sendLocal(session, settings, messages, onDelta) {
+  const result = await local.stream(
+    session,
+    settings,
+    systemPrompt(settings),
+    withStyleReminder(settings, messages),
+    replyTokens(settings, messages),
+    onDelta
+  );
+  return { ...result, refused: false };
+}
+
 // ---------- Короткий запрос без потока (для служебных задач, например памяти) ----------
 
 async function complete(settings, system, user) {
+  if (settings.provider === 'local') return local.complete(settings, system, user);
   if (settings.provider === 'nvidia') {
     if (!settings.nvidiaKey) throw new Error('нет ключа NVIDIA');
     const res = await fetch(`${NVIDIA_BASE}/chat/completions`, {

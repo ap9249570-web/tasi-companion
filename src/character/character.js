@@ -170,6 +170,39 @@ function smoothMaterials(root) {
   });
 }
 
+// ---------- эмоции и рот ----------
+// У VRoid есть как улыбка на всё лицо, так и авторские формы отдельно для глаз и бровей.
+// При потягивании используем только верх лица, а во время речи оставляем рот гласным.
+const upperFace = {};
+function findUpperFace(gltf, ex) {
+  for (const name of ['happy', 'relaxed', 'sad', 'angry', surprisedName]) {
+    const parts = [];
+    for (const bind of ex.getExpression(name)?.binds || []) {
+      for (const mesh of bind.primitives || []) {
+        const ref = gltf.parser.associations.get(mesh);
+        const def = gltf.parser.json.meshes[ref?.meshes];
+        // VRM 0 хранит имена на примитиве, VRM 1 — на сетке.
+        const names = def?.extras?.targetNames || def?.primitives[ref?.primitives]?.extras?.targetNames;
+        const full = names?.[bind.index];
+        if (!full?.includes('Fcl_ALL_')) continue;
+        for (const region of ['EYE', 'BRW']) {
+          const index = names.indexOf(full.replace('Fcl_ALL_', 'Fcl_' + region + '_'));
+          if (index >= 0) parts.push({ mesh, index, weight: bind.weight });
+        }
+      }
+    }
+    upperFace[name] = parts;
+  }
+}
+
+function emo(ex, name, value, free, eyes = value) {
+  const full = value * free;
+  ex.setValue(name, full);
+  for (const part of upperFace[name]) {
+    part.mesh.morphTargetInfluences[part.index] = (eyes - full) * part.weight;
+  }
+}
+
 async function loadModel() {
   const loader = new T.GLTFLoader();
   loader.register((parser) => new T.VRMLoaderPlugin(parser));
@@ -191,6 +224,7 @@ async function loadModel() {
   // В моделях VRoid выражение удивления называется «Surprised» — даём ему обычное имя.
   const ex = vrm.expressionManager;
   surprisedName = ex && !ex.getExpression('surprised') && ex.getExpression('Surprised') ? 'Surprised' : 'surprised';
+  if (ex) findUpperFace(gltf, ex);
   vrm.lookAt.target = lookTarget;
   modelTop = new T.Box3().setFromObject(vrm.scene).max.y || 1.6;
   scene.add(vrm.scene);
@@ -429,11 +463,12 @@ function chooseNext() {
   }
   if (r < 0.6) return start('lookAround', rand(3.5, 5.5), { side: Math.random() < 0.5 ? -1 : 1 });
   if (cfg.mode !== 'quiet') {
-    if (r < 0.68) return start('stretch', 3.4);
-    if (r < 0.72) return start('yawn', 2.6);
-    if (r < 0.76) return gesture('wave');
-    if (r < 0.8) return gesture('folded', rand(4, 8)); // скрестила руки, ждёт
-    if (r < 0.82 && cfg.mode === 'chatty') return gesture('dance'); // пританцовывает от скуки
+    if (r < 0.72) return hobby(); // занята делом: предметы в руках
+    if (r < 0.76) return start('stretch', 3.4);
+    if (r < 0.79) return start('yawn', 2.6);
+    if (r < 0.82) return gesture('wave');
+    if (r < 0.86) return gesture('folded', rand(4, 8)); // скрестила руки, ждёт
+    if (r < 0.88 && cfg.mode === 'chatty') return gesture('dance'); // пританцовывает от скуки
   }
   start('idle', rand(5, 11));
 }
@@ -536,7 +571,7 @@ let walkT = 0; // время в клипе ходьбы: идёт ровно с 
 let gest = { name: '', t: 0, dur: 0 };
 // dur — для петли (скрещённые руки): сколько секунд держать.
 function gesture(name, dur) {
-  if (!motions?.[name] || press?.dragging || seated() || pos.y < ground() - 1) return;
+  if (!motions?.[name] || press?.dragging || seated() || pos.y < ground() - 1 || chore) return;
   gest = { name, t: 0, dur: dur || clipLength(name) };
   softUntil = performance.now() + 500;
   if (act.name !== 'idle') start('idle', gest.dur + rand(1, 3));
@@ -553,6 +588,7 @@ const blinkGap = () => {
 };
 let glance = { x: 0, y: 0, next: 0 };
 let mouth = 0;
+let mouthHold = 0; // рот недавно открывался (речь, зевок): держится дольше, чем сам mouth
 const look = { x: 0, y: 0 }; // куда повёрнута голова
 const eye = { x: 0, y: 0, tx: 0, ty: 0 }; // куда смотрят глаза: они успевают раньше головы
 let microAt = 0;
@@ -561,7 +597,30 @@ const lip = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
 const LIP_SHAPES = ['aa', 'ih', 'ou', 'ee', 'oh'];
 const LIP_GAIN = { aa: 1, ih: 0.75, ou: 0.85, ee: 0.8, oh: 0.9 }; // у каждой формы рот открывается по-своему
 const smoothQ = {}; // поза прошлого кадра: каждую кость доводим до новой позы плавно
-let landT = 9; // секунд с приземления
+// Локоть и колено — шарниры: гнутся только в одну сторону и не до бесконечности. Любая смесь записей
+// и поз проходит через эту страховку: переразгиб назад (сверх ~5°) убираем, слишком сильный сгиб
+// ограничиваем. Оси VRM 1.0 (лицом к +Z, левая рука вдоль +X): предплечье гнётся вперёд, голень назад.
+const HINGES = {
+  leftLowerArm: { axis: new T.Vector3(1, 0, 0), bend: new T.Vector3(0, 0, 1) },
+  rightLowerArm: { axis: new T.Vector3(-1, 0, 0), bend: new T.Vector3(0, 0, 1) },
+  leftLowerLeg: { axis: new T.Vector3(0, -1, 0), bend: new T.Vector3(0, 0, -1) },
+  rightLowerLeg: { axis: new T.Vector3(0, -1, 0), bend: new T.Vector3(0, 0, -1) },
+};
+const HINGE_BACK = 0.08; // допуск переразгиба, рад
+const HINGE_MAX = 2.6; // наибольший сгиб, рад (~150°)
+const hingeDir = new T.Vector3();
+const hingeTo = new T.Vector3();
+const hingeQ = new T.Quaternion();
+function limitHinge(q, h) {
+  hingeDir.copy(h.axis).applyQuaternion(q); // куда смотрит предплечье/голень в осях родителя
+  const fwd = hingeDir.dot(h.bend);
+  hingeTo.copy(hingeDir);
+  if (fwd < -Math.sin(HINGE_BACK)) hingeTo.addScaledVector(h.bend, -Math.sin(HINGE_BACK) - fwd);
+  const a = hingeTo.normalize().dot(h.axis);
+  if (a < Math.cos(HINGE_MAX)) hingeTo.addScaledVector(h.axis, -a).normalize().multiplyScalar(Math.sin(HINGE_MAX)).addScaledVector(h.axis, Math.cos(HINGE_MAX));
+  if (!Number.isFinite(hingeTo.x) || hingeTo.distanceToSquared(hingeDir) < 1e-10) return;
+  q.premultiply(hingeQ.setFromUnitVectors(hingeDir, hingeTo));
+}let landT = 9; // секунд с приземления
 let happyUntil = 0;
 let surprisedUntil = 0;
 let emotion = { name: '', until: 0 }; // эмоция по смыслу фразы, которую сейчас говорит
@@ -748,6 +807,38 @@ api.onAct?.((name) => {
   }
 });
 
+// Строгий режим: человек отвлёкся. warn — идёт к окну, смотрит на него и качает головой;
+// act — «колдует» (закрывает вкладку или сворачивает); cancel — отстала (вернулся к делу — радуется).
+let attention = { x: 0, y: 0, until: 0 };
+api.onAttention?.((a) => {
+  if (!a || press?.dragging) return;
+  const now = performance.now();
+  const onGround = pos.y >= ground() - 1;
+  if (a.phase === 'cancel') {
+    attention.until = 0;
+    if (a.happy) {
+      happyUntil = now + 2000;
+      gesture('nod');
+    }
+    return;
+  }
+  attention = { x: a.x, y: a.y, until: now + (a.sec || 4) * 1000 };
+  if (a.phase === 'act') {
+    gesture('magic');
+    return;
+  }
+  // warn
+  if (act.name === 'sleep') tell('woke');
+  if (seated()) start('idle', 2);
+  surprisedUntil = now + 800;
+  const lo = perch ? perch.x - W * 0.2 : area.x - W * 0.2;
+  const hi = perch ? perch.x + perch.w - W * 0.8 : area.x + area.width - W * 0.8;
+  const x = clamp(a.x - W / 2, lo, hi);
+  // Гулять запретили — не идёт, просто качает головой на месте.
+  if (onGround && cfg.walk !== false && Math.abs(x - pos.x) > 40) start('walk', 20, { x, asked: true, thenGesture: 'no' });
+  else gesture('no');
+});
+
 function startle(now) {
   startledAt = now;
   jerk.path = -1e9; // этот рывок уже отработан
@@ -929,7 +1020,7 @@ function update(dt, now) {
 
   // --- сон и отдых, пока человека нет ---
   if (!busy() && !dragging && onGround) {
-    if (userIdle > SIT_AFTER && !seated() && act.name !== 'yawn' && act.name !== 'walk') start('sit', Infinity);
+    if (userIdle > SIT_AFTER && !seated() && act.name !== 'yawn' && act.name !== 'walk' && act.name !== 'fly') start('sit', Infinity);
     if (act.name === 'sit' && userIdle > SLEEP_AFTER) {
       start('sleep', Infinity);
       tell('slept');
@@ -946,7 +1037,10 @@ function update(dt, now) {
 
   // --- перемещение окна: ходьба, падение, бросок ---
   let wantSpeed = 0;
-  if (!dragging) {
+  if (!dragging && act.name === 'fly') {
+    flyStep(dt, now);
+    sendPos();
+  } else if (!dragging) {
     if (act.name === 'jump' && !act.data.launched) {
       // Присела перед прыжком; окно за это время могли закрыть.
       if (!usable(plat) || plat.id !== act.data.id) start('idle', rand(2, 4));
@@ -1005,8 +1099,10 @@ function update(dt, now) {
       // Подойти попросили из чата — идёт, даже пока говорит.
       if ((!canWalk() && !act.data.asked) || (Math.abs(left) < 3 && walkSpeed < 0.1)) {
         const then = act.data.thenJump;
+        const thenGesture = act.data.thenGesture;
         start('idle', rand(4, 9));
         if (then && plat?.id === then) jumpTo(plat); // подошла к окну — теперь прыжок
+        if (thenGesture) gesture(thenGesture, thenGesture === 'folded' ? 4 : 0); // подошла — качает головой
       }
       else if (turned && onGround) wantSpeed = Math.abs(left) > stopDist + 2 ? WALK_SPEED : Math.abs(left) > 3 ? 0.08 : 0;
       if (act.name === 'walk') pos.x += dir * Math.min((walkSpeed * side * dt) / mpp, Math.abs(left));
@@ -1031,7 +1127,7 @@ function update(dt, now) {
 
   // --- поворот тела ---
   const walkDir =
-    act.name === 'walk' ? Math.sign(act.data.x - pos.x) || 1 : act.name === 'jump' ? Math.sign(act.data.tx - pos.x) * 0.5 : 0;
+    act.name === 'walk' ? Math.sign(act.data.x - pos.x) || 1 : act.name === 'jump' ? Math.sign(act.data.tx - pos.x) * 0.5 : act.name === 'fly' ? (chore?.dir || 0) * 0.6 : 0;
   const turnBefore = facing;
   facing = ease(facing, walkDir * TURN, 4, dt);
   const turning = Math.abs(facing - turnBefore) / Math.max(dt, 1e-3); // рад/с
@@ -1069,7 +1165,7 @@ function update(dt, now) {
   idleT += dt;
   walkT += dt * Math.max(walkSpeed / CLIP_SPEED, shuffle);
   wt('drag', dragging ? 1 : 0, 6, dt);
-  wt('fall', !dragging && !onGround ? 1 : 0, 7, dt);
+  wt('fall', !dragging && !onGround && act.name !== 'fly' ? 1 : 0, 7, dt);
   wt('stretch', actOn('stretch') * Math.sin(Math.min(1, act.t / act.dur) * Math.PI), 8, dt);
   wt('yawn', actOn('yawn') * (act.t < act.dur * 0.75 ? 1 : 0), 5, dt);
   wt('sit', seated() && !dragging ? 1 : 0, 2.2, dt);
@@ -1130,6 +1226,17 @@ function update(dt, now) {
     bothHands('open', k * 0.8); // растопырила пальцы от неожиданности
   }
 
+  // Летит по делу: колени чуть поджаты, носочки вниз, тело покачивается в воздухе.
+  wt('fly', act.name === 'fly' && !dragging ? 1 : 0, 5, dt);
+  if (w.fly > 0.001) {
+    const k = w.fly;
+    const sway = Math.sin(t * 2.2) * 0.08;
+    add('leftUpperLeg', -0.25 + sway, 0, 0.04, k);
+    add('rightUpperLeg', -0.1 - sway, 0, -0.04, k);
+    both('LowerLeg', 0.55, 0, 0, k);
+    both('Foot', 0.5, 0, 0, k);
+  }
+
   // Приземление: коленки пружинят.
   if (land > 0) {
     both('UpperLeg', -0.45, 0, 0, land);
@@ -1165,11 +1272,17 @@ function update(dt, now) {
     bothHands('soft', k * 0.5);
   }
 
-  // Потягивается: руки вверх.
+  // Потягивается: руки вверх через стороны, к концу чуть вперёд (не за голову), плечи приподняты.
+  // Локти почти прямые и сгибаются только вперёд, по шарниру. Раньше предплечья заваливались
+  // вбок к голове (поворот поперёк шарнира) — локоть выглядел вывернутым в обратную сторону.
   if (w.stretch > 0.001) {
     const k = w.stretch * stand;
-    both('UpperArm', 0, 0, -2.75, k);
-    both('LowerArm', 0, -0.25, -0.3, k);
+    both('Shoulder', 0, 0, -0.12, k);
+    both('UpperArm', 0.25 * k, 0, -2.7, k);
+    both('LowerArm', 0, -0.12, 0, k); // от стойки остаётся лёгкий сгиб вперёд, ~8°
+    // Запись стойки уступает позе сразу, а не по мере подъёма рук: тогда руки идут ровно через стороны,
+    // а не по смешанной дуге между записанной стойкой (там плечо чуть повёрнуто) и позой.
+    for (const n of ['leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm']) ov[n] = Math.max(ov[n], Math.min(1, k * 8));
     add('spine', -0.1, 0, 0, k);
     add('head', -0.2, 0, 0, k);
     both('Foot', 0.25, 0, 0, k); // привстаёт на носочки
@@ -1179,8 +1292,9 @@ function update(dt, now) {
   // Зевает, прикрывая рот ладошкой.
   if (w.yawn > 0.001) {
     const k = w.yawn;
-    add('rightUpperArm', -1.1, 0.25, -0.2, k);
-    add('rightLowerArm', 0, 2.4, 0, k);
+    // Локоть ниже и впереди груди, сгиб ~130°: ладонь перед ртом, а не в шее (раньше сгиб 152° заводил кисть в подбородок).
+    add('rightUpperArm', -1.12, 0.25, 0.2, k);
+    add('rightLowerArm', 0, 2.0, 0, k);
     add('rightHand', 0, 0.1, 0.35, k);
     add('head', -0.18, 0, 0.06, k);
     add('spine', -0.04, 0, 0, k);
@@ -1253,6 +1367,11 @@ function update(dt, now) {
   headSpot.x = ((proj.x + 1) / 2) * W;
   headSpot.y = ((1 - proj.y) / 2) * H - 0.06 / mpp;
   headSpot.r = 0.14 / mpp;
+  // Где ладонь (прошлый кадр): по ней персонаж подлетает к значку или крестику.
+  const hp = handAt('right', tmpV2).project(camera);
+  handPx.x = ((hp.x + 1) / 2) * W;
+  handPx.y = ((1 - hp.y) / 2) * H;
+  handPx.ok = true;
   const dx = cursor.x - (pos.x + headSpot.x);
   const dy = cursor.y - (pos.y + headSpot.y);
   const near = Math.hypot(dx, dy) < 900;
@@ -1271,6 +1390,10 @@ function update(dt, now) {
   if (clickGaze) {
     lx = ((clickLook.x - (pos.x + headSpot.x)) * mpp) / 1.4;
     ly = (-(clickLook.y - (pos.y + headSpot.y)) * mpp) / 1.4;
+  } else if (now < attention.until && !dragging) {
+    // Строгий режим: смотрит на окно, от которого надо отвлечь.
+    lx = ((attention.x - (pos.x + headSpot.x)) * mpp) / 1.4;
+    ly = (-(attention.y - (pos.y + headSpot.y)) * mpp) / 1.4;
   } else if (followCursor) {
     lx = (dx * mpp) / 1.4;
     ly = (-dy * mpp) / 1.4;
@@ -1326,8 +1449,8 @@ function update(dt, now) {
 
   // --- выражения лица ---
   const happy = now < happyUntil || em === 'happy' ? 1 : 0;
-  const closedSmile = pet.active || act.name === 'stretch'; // ^^ — глаза-дужки
-  setExpr('happy', closedSmile ? 1 : happy * 0.85, 6, dt);
+  setExpr('happy', pet.active ? 1 : happy * 0.85, 6, dt);
+  setExpr('stretchSmile', actOn('stretch'), 6, dt);
   setExpr('surprised', now < surprisedUntil || em === 'surprised' ? 0.7 : 0, 8, dt);
   setExpr('sad', em === 'sad' ? 0.75 : 0, 4, dt);
   setExpr('angry', em === 'angry' ? 0.5 : 0, 4, dt);
@@ -1357,7 +1480,8 @@ function update(dt, now) {
       blink.next = Math.random() < 0.15 ? rand(0.08, 0.2) : blinkGap();
     }
   }
-  if (expr.happy > 0.4 || expr.surprised > 0.3) blinkV = 0;
+  const smile = Math.max(expr.happy, expr.stretchSmile);
+  if (smile > 0.4 || expr.surprised > 0.3) blinkV = 0;
   // Взгляд вниз — веки чуть опускаются вслед за глазами.
   blinkV = Math.max(blinkV, expr.sleepy, clamp(-eye.y * 0.35, 0, 0.25));
 
@@ -1385,14 +1509,23 @@ function update(dt, now) {
 
   const ex = vrm.expressionManager;
   if (ex) {
-    const open = 1 - mouth;
-    ex.setValue('happy', expr.happy * (1 - expr.sleepy));
-    ex.setValue(surprisedName, expr.surprised * open);
-    ex.setValue('sad', expr.sad * open);
-    ex.setValue('angry', expr.angry * open);
-    ex.setValue('relaxed', expr.relaxed * (1 - expr.happy) * (1 - mouth * 0.6));
-    ex.setValue('blink', expr.happy > 0.4 ? 0 : blinkV);
-    for (const k of LIP_SHAPES) ex.setValue(k, Math.min(1, mouth * lip[k] * LIP_GAIN[k] * 1.25));
+    // Возвращаем улыбку медленнее, чтобы она не мигала между слогами.
+    mouthHold = ease(mouthHold, mouth, mouth > mouthHold ? 30 : 2.5, dt);
+    const free = (1 - expr.stretchSmile) * (1 - clamp(Math.max(mouth, mouthHold) * 2.5, 0, 1));
+    emo(ex, 'happy', expr.happy * (1 - expr.sleepy), free, smile * (1 - expr.sleepy));
+    emo(ex, surprisedName, expr.surprised, free);
+    emo(ex, 'sad', expr.sad, free);
+    emo(ex, 'angry', expr.angry, free);
+    emo(ex, 'relaxed', expr.relaxed * (1 - smile), free);
+    ex.setValue('blink', smile > 0.4 ? 0 : blinkV);
+    // Гласные вместе раскрывают рот не шире одной «а» целиком.
+    let sum = 0;
+    const vow = LIP_SHAPES.map((k) => {
+      const v = Math.min(1, mouth * lip[k] * LIP_GAIN[k] * 1.25);
+      sum += v;
+      return v;
+    });
+    LIP_SHAPES.forEach((k, j) => ex.setValue(k, sum > 1 ? vow[j] / sum : vow[j]));
   }
 
   // --- применяем позу ---
@@ -1425,6 +1558,7 @@ function update(dt, now) {
     if (!Number.isFinite(q.x + q.y + q.z + q.w)) q.identity();
     const prev = (smoothQ[name] ||= q.clone());
     prev.slerp(q, 1 - Math.exp(-poseRate * dt));
+    if (HINGES[name]) limitHinge(prev, HINGES[name]);
     bones[name].quaternion.copy(prev);
     // Модели VRM 0.x развёрнуты на 180°: их кости поворачиваем зеркально по X и Z.
     if (v0) bones[name].quaternion.set(-prev.x, prev.y, -prev.z, prev.w);
@@ -1479,6 +1613,273 @@ function update(dt, now) {
     spawn(zzzTex, rand(0.08, 0.11), top.clone().add(new T.Vector3(0.12, -0.05, 0.1)), { x: 0.05, y: 0.08 });
   }
   updateParticles(dt);
+  updateProps(dt, now);
+}
+
+// ---------- дела руками: значки, окна, предметы ----------
+// Главный процесс (src/desk.js) просит: подлететь к кнопке окна и нажать (press), или взять значок
+// и унести (carry). Она отвечает шагами grab / drop / hit — в этот миг делается настоящее действие — и done.
+
+const emojiTex = {};
+function emojiSprite(e, size) {
+  emojiTex[e] ||= spriteTexture((g, s) => {
+    g.font = `${s * 0.78}px "Segoe UI Emoji", sans-serif`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(e, s / 2, s * 0.54);
+  });
+  return newSprite(emojiTex[e], size);
+}
+function newSprite(tex, size) {
+  const sp = new T.Sprite(new T.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.renderOrder = 11;
+  sp.scale.setScalar(size);
+  scene.add(sp);
+  return sp;
+}
+function dropSprite(sp) {
+  if (!sp) return;
+  scene.remove(sp);
+  if (!Object.values(emojiTex).includes(sp.material.map)) sp.material.map?.dispose();
+  sp.material.dispose();
+}
+// Точка в ладони: чуть ниже и впереди кисти.
+const handAt = (side, out) => vrm.humanoid.getRawBoneNode(`${side}Hand`).getWorldPosition(out).add(tmpPalm);
+const tmpPalm = new T.Vector3(0, -0.03, 0.06);
+const handPx = { x: 0, y: 0, ok: false }; // где правая ладонь относительно левого верхнего угла окна, пикселей
+
+// Предметы во время занятий: эмодзи в руке с доли жеста from по to. ground — вырастает у ног и остаётся.
+const PROPS = {
+  drink: { e: '🧋', hand: 'left', from: 0.12, to: 0.88 },
+  phone: { e: '📱', hand: 'right' },
+  lantern: { e: '🏮', hand: 'right' },
+  water: { e: '🚿', hand: 'right', drops: true },
+  open: { e: '🎁', feet: true, to: 0.6, burst: '💖' }, // подарок стоит перед ней, она наклоняется и открывает
+  throw: { e: '🏐', hand: 'right', to: 0.42, fly: true },
+  harvest: { e: '🥕', hand: 'right', from: 0.5, to: 1 },
+};
+// Работа на коленях (fiddle, plant) из набора не берём: окно кончается у её ступней, и колени уходят под панель задач.
+const HOBBIES = Object.keys(PROPS);
+let lastHobby = '';
+// Занятие от скуки: что-то пьёт, звонит, поливает, чинит, сажает цветок, открывает подарок, бросает мяч.
+function hobby() {
+  const pick = HOBBIES.filter((n) => motions[n] && n !== lastHobby);
+  const name = pick[Math.floor(Math.random() * pick.length)];
+  if (!name) return start('idle', rand(4, 8));
+  lastHobby = name;
+  gesture(name, motions[name].loop ? rand(5, 8) : 0);
+}
+let prop = { gest: '', sp: null, done: false };
+const flying = []; // брошенные предметы и цветы у ног: { sp, vx, vy, life, max, ground }
+function updateProps(dt, now) {
+  const def = gest.name && PROPS[gest.name];
+  const k = gest.name ? gest.t / gest.dur : 0;
+  if (prop.gest !== gest.name) {
+    dropSprite(prop.sp);
+    prop = { gest: gest.name, sp: null, done: false };
+  }
+  if (def && !def.ground) {
+    const show = k >= (def.from || 0) && k <= (def.to ?? 1);
+    if (show && !prop.sp && !prop.done) prop.sp = emojiSprite(def.e, 0.12);
+    if (prop.sp && def.feet) prop.sp.position.set(pos.x * mpp, -pos.y * mpp + 0.07, 0.25); // у ног (ступни — в точке модели)
+    else if (prop.sp) handAt(def.hand, prop.sp.position);
+    if (!show && prop.sp && k > (def.to ?? 1)) {
+      // Конец «держит»: мяч улетает, подарок раскрывается сердечками.
+      if (def.fly) flying.push({ sp: prop.sp, vx: rand(-0.3, 0.3), vy: 2.2, life: 0, max: 1.4 });
+      else dropSprite(prop.sp);
+      if (def.burst) for (let i = 0; i < 6; i++) spawn(heartTex, rand(0.06, 0.09), prop.sp.position.clone(), { x: rand(-0.12, 0.12), y: rand(0.1, 0.22) });
+      prop.sp = null;
+      prop.done = true;
+    }
+    if (prop.sp && def.drops && now > nextDrop) {
+      nextDrop = now + 120;
+      spawn(dropTex, 0.035, prop.sp.position.clone().add(new T.Vector3(0.05, -0.04, 0)), { x: 0.02, y: -0.35 });
+    }
+    if (prop.sp && def.spark && now > nextDrop) {
+      nextDrop = now + rand(250, 500);
+      spawn(sparkTex, rand(0.04, 0.06), prop.sp.position.clone(), { x: rand(-0.08, 0.08), y: 0.12 });
+    }
+  }
+  if (def?.ground && k >= def.from && !prop.done) {
+    prop.done = true;
+    const sp = emojiSprite(def.ground, 0.1);
+    handAt('right', sp.position);
+    sp.position.y = -pos.y * mpp + 0.05; // у ног
+    flying.push({ sp, vx: 0, vy: 0, life: 0, max: 9, ground: true });
+  }
+  for (let i = flying.length - 1; i >= 0; i--) {
+    const f = flying[i];
+    f.life += dt;
+    if (!f.ground) {
+      f.vy -= 3 * dt;
+      f.sp.position.x += f.vx * dt;
+      f.sp.position.y += f.vy * dt;
+    } else f.sp.scale.setScalar(0.1 * Math.min(1, f.life * 2)); // вырастает
+    f.sp.material.opacity = 1 - smooth(clamp((f.life - f.max + 0.6) / 0.6, 0, 1));
+    if (f.life >= f.max) {
+      dropSprite(f.sp);
+      flying.splice(i, 1);
+    }
+  }
+}
+let nextDrop = 0;
+const dropTex = spriteTexture((g, s) => {
+  g.fillStyle = '#5fb4ff';
+  g.beginPath();
+  g.moveTo(s / 2, s * 0.1);
+  g.quadraticCurveTo(s * 0.85, s * 0.6, s / 2, s * 0.9);
+  g.quadraticCurveTo(s * 0.15, s * 0.6, s / 2, s * 0.1);
+  g.fill();
+});
+const sparkTex = spriteTexture((g, s) => {
+  g.fillStyle = '#ffd34d';
+  g.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const r = i % 2 ? s * 0.14 : s * 0.46;
+    const a = (i / 8) * Math.PI * 2 - Math.PI / 2;
+    g.lineTo(s / 2 + Math.cos(a) * r, s / 2 + Math.sin(a) * r);
+  }
+  g.fill();
+});
+
+let chore = null; // { id, kind, phase, from, to, at, play, sp, t, wander }
+// hand — где была ладонь в этот миг (точки экрана): для самопроверки, что она дотянулась до цели.
+const choreStep = (step) => chore && api.chore?.({ id: chore.id, step, hand: { x: Math.round(pos.x + handPx.x), y: Math.round(pos.y + handPx.y) } });
+// Поза в воздухе и жесты там же: обычный gesture() в полёте не играет.
+// Без имени — просто стойка (в полёте ноги поджаты, см. w.fly): запись «парит» разводила руки, как в Т-позе.
+function airPose(name, dur) {
+  gest = name ? { name, t: 0, dur: dur || clipLength(name) } : { name: '', t: 0, dur: 0 };
+  softUntil = performance.now() + 400;
+}
+api.onChore?.((c) => {
+  const can = vrm && !press?.dragging && cfg.walk !== false && cfg.mode !== 'quiet' && !chore;
+  if (!can || (c.kind === 'carry' && c.play && (busy() || seated()))) {
+    if (vrm && c.kind === 'press' && !press?.dragging) gesture('magic'); // «колдует» на месте
+    return api.chore?.({ id: c.id, step: 'skip' });
+  }
+  if (seated()) tell('woke');
+  chore = { ...c, phase: 'go', t: 0, sp: null };
+  if (c.kind === 'carry') {
+    if (c.img) {
+      const img = new Image();
+      img.src = c.img;
+      const tex = new T.Texture(img);
+      tex.colorSpace = T.SRGBColorSpace;
+      img.onload = () => (tex.needsUpdate = true);
+      chore.tex = tex;
+    }
+  }
+  perch = null;
+  vel.x = vel.y = 0;
+  start('fly', Infinity);
+  airPose('');
+  surprisedUntil = performance.now() + 500;
+});
+
+function endChore() {
+  choreStep('done');
+  if (chore?.sp) dropSprite(chore.sp);
+  chore = null;
+  gest.name = '';
+  // Отпускает магию — падает на пол или на окно, как после броска.
+  start('idle', rand(3, 6));
+}
+
+// Куда лететь сейчас: точка, к которой подвести ладонь.
+function choreTarget() {
+  const c = chore;
+  if (c.kind === 'press') return c.at;
+  if (c.phase === 'go' || c.phase === 'grab') return c.from;
+  if (c.phase === 'play') return c.wander;
+  return c.to || c.from;
+}
+
+function flyStep(dt, now) {
+  const c = chore;
+  if (!c) return start('idle', 2);
+  c.t += dt;
+  const tg = choreTarget();
+  // Ладонь — к цели; пока руку ещё не измерили, ставим цель в середину окна.
+  const hx = handPx.ok ? handPx.x : W / 2;
+  const hy = handPx.ok ? handPx.y : H / 2;
+  const want = { x: tg.x - hx, y: tg.y - hy };
+  // Сбоку от цели, а не телом поверх неё: ладонь тянется из-за края.
+  want.x = clamp(want.x, area.x - W * 0.45, area.x + area.width - W * 0.55);
+  want.y = clamp(want.y, area.y - H * 0.4, ground());
+  const dx = want.x - pos.x;
+  const dy = want.y - pos.y;
+  const dist = Math.hypot(dx, dy);
+  const sp = Math.min(900, dist * 3.2 + 40);
+  if (dist > 1) {
+    pos.x += (dx / dist) * Math.min(dist, sp * dt);
+    pos.y += (dy / dist) * Math.min(dist, sp * dt);
+  }
+  const arrived = dist < 8;
+  // Летит — лицом по ходу, на месте — к зрителю.
+  c.dir = dist > 30 ? Math.sign(dx) : 0;
+  if (now > nextDrop && dist > 30) {
+    nextDrop = now + 90;
+    spawn(sparkTex, rand(0.03, 0.05), new T.Vector3(pos.x * mpp + rand(-0.08, 0.08), -pos.y * mpp - 0.02, 0.05), { x: 0, y: -0.15 });
+  }
+  const gk = gest.name ? gest.t / gest.dur : 0;
+  if (c.phase === 'go' && arrived) {
+    c.phase = c.kind === 'press' ? 'hit' : 'grab';
+    airPose(c.kind === 'press' ? (c.hard ? 'punch' : 'press') : 'pickup');
+    c.stepped = false;
+  } else if (c.phase === 'hit') {
+    if (!c.stepped && gk > 0.45) {
+      c.stepped = true;
+      choreStep('hit');
+      for (let i = 0; i < 5; i++) spawn(sparkTex, rand(0.05, 0.08), handAt('right', new T.Vector3()), { x: rand(-0.2, 0.2), y: rand(-0.1, 0.2) });
+    }
+    if (!gest.name || gk >= 1) endChore();
+  } else if (c.phase === 'grab') {
+    if (!c.stepped && gk > 0.5) {
+      c.stepped = true;
+      choreStep('grab');
+      c.sp = c.tex ? newSprite(c.tex, 0.15) : emojiSprite(c.emoji || '📄', 0.15);
+    }
+    if (!gest.name || gk >= 1) {
+      c.phase = c.play ? 'play' : c.to ? 'carry' : 'toss';
+      c.t = 0;
+      c.wander = { x: c.from.x + rand(-260, 260), y: c.from.y + rand(-80, 160) };
+      airPose(c.phase === 'toss' ? 'throw' : '');
+      c.stepped = false;
+      happyUntil = now + 2000;
+    }
+  } else if (c.phase === 'play') {
+    // Играет: летает со значком, подбрасывает и ловит.
+    if (arrived || c.t % 2.5 < dt) c.wander = { x: c.from.x + rand(-300, 300), y: c.from.y + rand(-60, 200) };
+    if (c.t > 6) {
+      c.phase = 'carry';
+      c.t = 0;
+    }
+  } else if (c.phase === 'carry' && arrived) {
+    c.phase = 'drop';
+    airPose('pickup');
+    c.stepped = false;
+  } else if (c.phase === 'drop') {
+    if (!c.stepped && gk > 0.5) {
+      c.stepped = true;
+      choreStep('drop');
+      dropSprite(c.sp);
+      c.sp = null;
+    }
+    if (!gest.name || gk >= 1) endChore();
+  } else if (c.phase === 'toss') {
+    if (!c.stepped && gk > 0.52) {
+      c.stepped = true;
+      choreStep('drop');
+      if (c.sp) flying.push({ sp: c.sp, vx: rand(-0.6, 0.6), vy: 1.8, life: 0, max: 1.3 });
+      c.sp = null;
+    }
+    if (!gest.name || gk >= 1) endChore();
+  }
+  if (chore?.sp) {
+    handAt('right', chore.sp.position);
+    if (chore.phase === 'play') chore.sp.position.y += Math.abs(Math.sin(chore.t * 3.2)) * 0.25; // подбрасывает
+  }
+  if (c.t > 30) endChore(); // страховка: что-то пошло не так — заканчиваем
 }
 
 // ---------- прозрачные места пропускают клики ----------
@@ -1526,6 +1927,10 @@ if (location.search.includes('debug')) {
     },
     emote: (name) => (emotion = { name, until: performance.now() + 60000 }),
     gesture,
+    hobby,
+    get choreNow() {
+      return chore;
+    },
     bones,
     window: (info) => onWindow(info),
     jump: () => jumpTo(plat),
@@ -1544,6 +1949,13 @@ if (location.search.includes('debug')) {
     },
     headSpot,
     renderer,
+    get vrm() {
+      return vrm;
+    },
+    w,
+    expr,
+    camera,
+    smoothQ,
   };
 }
 

@@ -5,7 +5,7 @@ const settingsStore = require('./settings');
 const { ChatSession, listNvidiaModels } = require('./chat');
 const stt = require('./stt');
 const tts = require('./tts');
-const { fixName, addressed } = require('./namefix');
+const { fixName, addressed, isMishearing } = require('./namefix');
 const listen = require('./listen');
 const memory = require('./memory');
 const { memorizeLater } = require('./memorize');
@@ -15,6 +15,9 @@ const senses = require('./senses');
 const eyes = require('./eyes');
 const hearing = require('./hearing');
 const updates = require('./updates');
+const local = require('./local');
+const focus = require('./focus');
+const desk = require('./desk');
 
 // Размеры мини-окна: компактное и развёрнутое (с историей переписки).
 const WIDTH = 380;
@@ -102,6 +105,7 @@ function applyCharacter(s) {
   mascot.apply(s, win?.getBounds());
   eyes.sync(); // «Смотреть постоянно» включили или выключили
   hearing.sync(); // «Слушать постоянно»
+  focus.sync(); // строгий режим: выключили — перестаёт следить
   if (tray) tray.setContextMenu(trayMenu());
 }
 
@@ -211,7 +215,9 @@ app.whenReady().then(() => {
   } catch {
     // в некоторых окружениях Linux трей недоступен — это не критично
   }
-  mascot.init({ showChat, hideAll, saveSettings, shouldShow: () => !allHidden });
+  mascot.init({ showChat, hideAll, saveSettings, shouldShow: () => !allHidden, onClicked: () => focus.cancel('click') });
+  initFocus();
+  desk.init(() => settingsStore.load());
   applyCharacter(settingsStore.load());
   globalShortcut.register('CommandOrControl+Shift+Space', toggleWindow);
   pc.initTimers(timerFired);
@@ -221,6 +227,9 @@ app.whenReady().then(() => {
     const voice = settingsStore.load().voice || '';
     if (voice.startsWith('neural:')) tts.warmUp(voice.slice(7));
     stt.warmUp();
+    // Своя модель (Ollama): загружаем в видеокарту заранее, иначе первый ответ ждёт загрузку (~5–10 с).
+    const s = settingsStore.load();
+    if (s.provider === 'local') local.warm(s);
   }, 1500);
 
   app.on('activate', () => {
@@ -259,6 +268,7 @@ const KEY_PAGES = {
   nvidia: 'https://build.nvidia.com/settings/api-keys',
   claude: 'https://platform.claude.com/settings/keys',
   fish: 'https://fish.audio/',
+  ollama: 'https://ollama.com/download',
 };
 ipcMain.handle('open:keyPage', (_e, which) => {
   if (KEY_PAGES[which]) shell.openExternal(KEY_PAGES[which]);
@@ -304,7 +314,12 @@ ipcMain.handle('chat:send', async (e, text) => {
       if (!sender.isDestroyed()) sender.send('chat:web', ev);
     },
     bodyAction,
-    (cmd, signal) => (senses.COMMANDS[cmd.kind] ? runSense(sender, s, cmd, signal) : runPc(sender, cmd, signal))
+    (cmd, signal) =>
+      cmd.kind === 'ИМЯ'
+        ? renameFromChat(sender, s, cmd.arg, String(text))
+        : senses.COMMANDS[cmd.kind]
+          ? runSense(sender, s, cmd, signal)
+          : runPc(sender, cmd, signal)
   );
   // Если пришлось сменить снятую с поддержки модель NVIDIA — запоминаем новую.
   if (res.modelChanged) {
@@ -362,6 +377,49 @@ async function runPc(sender, cmd, signal) {
   return r;
 }
 
+// Новое имя из разговора («теперь тебя зовут Мия» → [[ИМЯ: Мия]]). Сохраняем, только если это имя
+// действительно прозвучало в словах пользователя: модель не должна переименовать себя сама.
+function renameFromChat(sender, s, arg, userText) {
+  const send = (ev) => !sender.isDestroyed() && sender.send('chat:pc', { kind: 'ИМЯ', arg, label: 'Новое имя', ...ev });
+  const name = settingsStore.cleanName(arg);
+  const fail = (text) => {
+    send({ stage: 'fail', error: text.split('.')[0] });
+    return { ok: false, text };
+  };
+  if (!String(arg || '').trim() || name.length > 40) return fail('имя не сохранено: оно пустое или слишком длинное. Спроси, как тебя назвать.');
+  if (userText.startsWith('(') || !nameMentioned(name, userText)) {
+    return fail(`имя не сохранено: пользователь не называл имя «${name}». Меняй имя, только когда он сам просит и называет новое имя.`);
+  }
+  const old = s.name;
+  if (name === old) {
+    send({ stage: 'done', show: name });
+    return { ok: true, show: name, text: `тебя и так зовут ${name}, ничего менять не нужно.` };
+  }
+  const saved = saveSettings({ name });
+  s.name = saved.name; // продолжение этого же ответа уже под новым именем
+  s.prevName = saved.prevName;
+  send({ stage: 'done', show: saved.name });
+  return {
+    ok: true,
+    show: saved.name,
+    text: `имя сохранено: теперь тебя зовут ${saved.name} (раньше — ${old}). На «${saved.name}» ты откликаешься голосом. ` +
+      'Вернуть прежнее имя можно так же, словами, или на вкладке «Персонаж». Ответь пользователю коротко, в своём характере.',
+  };
+}
+
+// Прозвучало ли имя в словах пользователя: целиком или в другом падеже («Мией», «Кирой», «Лили»).
+function nameMentioned(name, text) {
+  const norm = (w) => w.toLowerCase().replace(/ё/g, 'е');
+  const words = (norm(text).match(/[\p{L}\p{M}-]+/gu) || []);
+  const parts = norm(name).match(/[\p{L}\p{M}-]+/gu) || [];
+  return parts.length > 0 && parts.every((p) => {
+    const stem = p.length >= 4 ? p.slice(0, -1) : p.length === 3 ? p.slice(0, 2) : p;
+    if (words.some((w) => w === p || (w.startsWith(stem) && w.length <= p.length + 3))) return true;
+    // имя латиницей, а сказано кириллицей (или наоборот): «Lily» ↔ «Лили»
+    return /[a-z]/.test(p + text.toLowerCase()) && words.some((w) => isMishearing(w, p));
+  });
+}
+
 // Глаза и уши: строка «Смотрю на экран…» в чате, как у действий на компьютере.
 async function runSense(sender, s, cmd, signal) {
   const label = senses.COMMANDS[cmd.kind].label;
@@ -371,6 +429,25 @@ async function runSense(sender, s, cmd, signal) {
   send({ stage: r.ok ? 'done' : 'fail', show: r.show || '', error: r.ok ? '' : r.show || r.text.split('.')[0] });
   return r;
 }
+
+// Строгий режим (src/focus.js): предупреждение с отсчётом в чате, вслух и телом персонажа.
+// Чат показываем без фокуса (showInactive): иначе активным станет Tasi, а не окно, которое надо свернуть.
+function initFocus() {
+  const toChat = (channel, value) => {
+    if (!win || win.webContents.isDestroyed()) return;
+    if (!allHidden && !win.isVisible()) win.showInactive();
+    win.webContents.send(channel, value);
+  };
+  focus.init({
+    settings: () => settingsStore.load(),
+    warn: (ev) => toChat('focus:warn', ev),
+    done: (ev) => toChat('focus:done', ev),
+    info: (text) => toChat('focus:info', text),
+    body: (p) => mascot.send('char:attention', p),
+  });
+}
+
+ipcMain.handle('focus:cancel', () => focus.cancel('stop'));
 
 // Оповещение «Клод закончил»: новый PR или влитый PR на GitHub — звук, фраза вслух и пузырь.
 function syncUpdates(s) {
@@ -420,6 +497,17 @@ ipcMain.handle('nvidia:models', async (_e, key) => {
   return listNvidiaModels(apiKey);
 });
 
+// ---- Своя модель (Ollama): каталог, скачивание по кнопке, удаление ----
+ipcMain.handle('local:catalog', () => local.catalog());
+ipcMain.handle('local:pull', async (e, id) => {
+  const sender = e.sender;
+  return local.pull(String(id), (p) => {
+    if (!sender.isDestroyed()) sender.send('local:progress', p);
+  });
+});
+ipcMain.handle('local:cancel', (_e, id) => local.cancelPull(String(id)));
+ipcMain.handle('local:remove', (_e, id) => local.remove(String(id)));
+
 // Компаньон заговаривает первым (по таймеру тишины в интерфейсе). Только если пользователь
 // сейчас за компьютером, окно не скрыто и режим это разрешает.
 ipcMain.handle('chat:proactive', async (_e, streak) => {
@@ -446,6 +534,9 @@ ipcMain.handle('chat:proactive', async (_e, streak) => {
 });
 
 ipcMain.handle('chat:stop', () => chat.stop());
+// Её перебили голосом: прервать ответ и оставить в истории только то, что она успела сказать вслух.
+// drop — не успела сказать ничего: вопрос и начатый ответ убираем, новая фраза его дополнит.
+ipcMain.handle('chat:interrupt', (_e, spoken, drop) => chat.interrupt(String(spoken || '').slice(0, 4000), Boolean(drop)));
 ipcMain.handle('chat:reset', () => chat.reset());
 
 ipcMain.handle('stt:transcribe', async (_e, audio) => {
@@ -460,7 +551,8 @@ function warmNetwork() {
   if (Date.now() - warmedAt < 3000) return;
   warmedAt = Date.now();
   const s = settingsStore.load();
-  const urls = [s.provider === 'nvidia' ? 'https://integrate.api.nvidia.com/v1/models' : 'https://api.anthropic.com/v1/models'];
+  if (s.provider === 'local') local.warm(s); // своя модель: заранее загружаем её в видеокарту
+  const urls = s.provider === 'local' ? [] : [s.provider === 'nvidia' ? 'https://integrate.api.nvidia.com/v1/models' : 'https://api.anthropic.com/v1/models'];
   if (s.voice === 'neural:fish') urls.push('https://api.fish.audio/v1/tts');
   for (const url of urls) fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(5000) }).catch(() => {});
 }
@@ -533,8 +625,15 @@ ipcMain.on('listen:audio', (e, audio) => {
       .then((text) => listen.judge(id, text, settingsStore.load().name))
       .catch(() => {});
   }
+  // Человек задумался посреди долгой мысли: окно решит, подать ли короткое «угу» (беседа ли это, включено ли).
+  if (res.react && !listenMic && !sender.isDestroyed()) {
+    const name = settingsStore.load().name;
+    sender.send('listen:react', { word: res.react.word, named: Boolean(addressed(fixName(res.react.text, name), name)) });
+  }
   queuePhrases(sender, res.phrases);
 });
+
+ipcMain.on('listen:echo', (_e, ms) => listen.echoed(Number(ms) || 0));
 
 // Сброс: компаньон договорил, режим выключили или поставили на паузу. Всё, что ждало
 // распознавания, сказано до этого момента — отвечать на это уже поздно. mic — началась запись по кнопке.
@@ -544,6 +643,22 @@ ipcMain.on('listen:reset', (_e, mic) => {
   listenMic = Boolean(mic);
   listen.reset(listenMic);
 });
+
+// Перебивание: пока компаньон говорит или думает, окно присылает звук сюда, а мы отвечаем,
+// слышна ли в нём речь (src/listen.js, отдельный VAD). Остальное решает окно: эхо ли это и перебили ли.
+let bargeError = false;
+ipcMain.on('barge:audio', (e, audio) => {
+  const samples = audio instanceof Float32Array ? audio : new Float32Array(audio);
+  let speech = false;
+  try {
+    speech = listen.bargeFeed(samples);
+  } catch (err) {
+    if (!bargeError) console.warn('barge:', err?.message || err);
+    bargeError = true;
+  }
+  if (!e.sender.isDestroyed()) e.sender.send('barge:vad', speech);
+});
+ipcMain.on('barge:reset', () => listen.bargeReset());
 
 // Кнопку микрофона нажали ещё раз: не ждём паузы, отдаём сказанное сразу.
 ipcMain.on('listen:flush', (e) => {
@@ -608,14 +723,25 @@ ipcMain.handle('hearing:status', () => hearing.status());
 
 ipcMain.handle('tts:voices', () => tts.availableVoices());
 
-ipcMain.handle('tts:speak', async (_e, text, voiceId, rate) => {
-  const { fishKey, fishVoice } = settingsStore.load();
-  return tts.synthesize(String(text).slice(0, 2000), String(voiceId), rate, { fishKey, fishVoice });
-});
-
 // Озвучка потоком (Fish Audio): куски звука уходят в окно по мере прихода, 'tts:chunk' с номером запроса.
 // Последнее сообщение — { done: true } и, если поток не получился, целый результат запасного голоса.
+// Обычный синтез тоже можно отменить по номеру (компаньона перебили): фразы из очереди тогда не синтезируются.
 const ttsStreams = new Map(); // номер запроса → AbortController
+
+ipcMain.handle('tts:speak', async (_e, text, voiceId, rate, reqId) => {
+  const { fishKey, fishVoice } = settingsStore.load();
+  const controller = new AbortController();
+  if (reqId != null) ttsStreams.set(reqId, controller);
+  try {
+    return await tts.synthesize(String(text).slice(0, 2000), String(voiceId), rate, { fishKey, fishVoice, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted) return { cancelled: true }; // отменили, пока фраза ждала очереди
+    throw err;
+  } finally {
+    if (reqId != null) ttsStreams.delete(reqId);
+  }
+});
+
 ipcMain.on('tts:stream', async (e, reqId, text, voiceId, rate) => {
   const sender = e.sender;
   const send = (msg) => !sender.isDestroyed() && sender.send('tts:chunk', reqId, msg);

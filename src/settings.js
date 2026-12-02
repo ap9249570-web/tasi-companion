@@ -5,7 +5,9 @@ const fs = require('fs');
 const path = require('path');
 
 const DEFAULTS = {
-  name: 'Таси',
+  name: 'Тасси',
+  prevName: '', // прежнее имя после переименования: чтобы она понимала старые реплики в истории
+  nameChosen: false, // имя выбрал сам пользователь (тогда имя по умолчанию его не заменяет)
   persona:
     'Ты дружелюбная и внимательная девушка-компаньон. Говоришь просто и тепло, без канцелярита. ' +
     'Помогаешь с учёбой и повседневными делами. Если не уверена в ответе, честно говоришь об этом.',
@@ -17,11 +19,23 @@ const DEFAULTS = {
   voice: 'neural:irina', // neural:<id> — нейросетевой голос, иначе имя голоса Windows
   fishVoice: '', // id голоса из библиотеки Fish Audio (для голоса neural:fish)
   fishVoiceTitle: '',
-  provider: '', // claude | nvidia; пусто — выбрать автоматически по сохранённому ключу
+  provider: '', // claude | nvidia | local; пусто — выбрать автоматически по сохранённому ключу
   nvidiaModel: 'deepseek-ai/deepseek-v4-flash',
+  localModel: '', // своя модель в Ollama (provider local), например llama3.1:8b — src/local.js
   webEnabled: true, // доступ к интернету: поиск, новости, погода, чтение страниц
   pcEnabled: true, // управление компьютером: программы, сайты, таймеры, громкость, окна (только белый список)
-  pcFiles: true, // доступ к файлам: поиск, открытие и удаление (в корзину, с подтверждением) в папках пользователя
+  pcFiles: true, // доступ к файлам: поиск и разрешённые действия в папках пользователя
+  // «Хозяйничать на компьютере» (src/pcplay.js, src/focus.js): всё выключено, пока пользователь сам не включит.
+  pcControl: false, // главный выключатель: без него ни одно действие ниже не выполняется
+  pcOpen: false, // открывать файлы и папки, показывать их в Проводнике
+  pcMinimize: false, // сворачивать окно, когда отвлёкся (строгий режим)
+  pcCloseTab: false, // закрывать вкладку браузера (Ctrl+W)
+  pcCloseWindow: false, // закрывать окна и браузер (мягко, как крестиком; не браузер — только после «да»)
+  pcMove: false, // перемещать и переименовывать файлы и папки
+  pcOrganize: false, // раскладывать файлы в папке по типам (сначала план и «да»)
+  pcMkdir: false, // создавать папки
+  pcDelete: false, // удалять файлы в корзину (каждый раз с «Да»)
+  pcStrict: false, // строгий режим: следит за отвлечениями, когда договорились заняться делом
   seeEnabled: false, // видеть экран: снимок по просьбе уходит в модель со зрением, не сохраняется
   seeAlways: false, // постоянные глаза: события окон + своя модель зрения (Ollama) каждые несколько секунд
   eyesInGames: false, // смотреть и в полноэкранных играх (иначе пауза, чтобы не отнимать видеокарту)
@@ -31,18 +45,34 @@ const DEFAULTS = {
   senseComments: false, // в разговорном режиме иногда самой комментировать экран и звук
   memoryEnabled: true, // запоминать важное о пользователе между разговорами
   alwaysListen: false, // микрофон всегда включён, отвечать, когда зовут по имени
+  bargeIn: true, // можно перебить голосом: начал говорить — она замолкает и слушает (src/renderer/renderer.js, barge)
+  backchannel: true, // изредка «угу»/«понимаю» в паузах, пока человек говорит (src/listen.js, backchannel)
   convoSeconds: 60, // беседа без имени после обращения: сколько секунд тишины до её конца (0 — без беседы)
   characterEnabled: true, // 3D-персонаж на рабочем столе
   characterModel: 'shino', // внешность: shino | vita | classic (src/character/MODEL-LICENSE.md)
   characterWalk: true, // гуляет по экрану сама
+  deskPlay: true, // иногда играет со значками рабочего стола и кладёт их на место (src/desk.js)
   characterWindows: true, // залезает на активное окно, прячется в полноэкранных играх и видео
-  githubAlerts: false, // (для автора проекта) звук и фраза, когда на GitHub появился новый PR (Клод закончил работу) или PR влили
+  githubAlerts: false, // звук и фраза, когда на GitHub появился новый PR (Клод закончил работу) или PR влили
   characterHeight: 400, // высота окна персонажа в пикселях (200–720)
 };
 
 const OLD_PERSONA =
   'Ты дружелюбный и внимательный компаньон. Говоришь просто и тепло, без канцелярита. ' +
   'Помогаешь с учёбой и повседневными делами. Если не уверен в ответе, честно говоришь об этом.';
+
+const OLD_NAMES = ['Таси'];
+
+// Имя: без лишних пробелов и кавычек, не длиннее 40 знаков; пустое — имя по умолчанию.
+function cleanName(name) {
+  const n = String(name || '')
+    .replace(/[«»"“”„'`<>[\]{}()*_#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40)
+    .trim();
+  return n || DEFAULTS.name;
+}
 
 const RETIRED_NVIDIA_MODELS = ['meta/llama-3.3-70b-instruct'];
 
@@ -88,6 +118,13 @@ function load() {
   delete s.talkativeness;
   // Старая личность по умолчанию была в мужском роде: заменяем, если пользователь её не менял.
   if (s.persona === OLD_PERSONA) s.persona = DEFAULTS.persona;
+  // Имя по умолчанию было «Таси», теперь «Тасси». Сохранённое старое имя по умолчанию заменяем,
+  // а имя, которое пользователь выбрал сам (даже то же «Таси»), не трогаем.
+  s.name = cleanName(s.name);
+  if (!s.nameChosen && OLD_NAMES.includes(s.name)) {
+    s.prevName = s.prevName || s.name;
+    s.name = DEFAULTS.name;
+  }
   if (!['work', 'quiet', 'chatty'].includes(s.mode)) s.mode = DEFAULTS.mode;
   if (!['off', 'rare', 'normal', 'often'].includes(s.initiative)) s.initiative = DEFAULTS.initiative;
   if (![0, 30, 60, 120, 300].includes(s.convoSeconds)) s.convoSeconds = DEFAULTS.convoSeconds;
@@ -104,7 +141,17 @@ function load() {
 
 function save(next) {
   const raw = readRaw();
-  const merged = { ...load(), ...next };
+  const current = load();
+  next = { ...next };
+  // Новое имя (из настроек или из разговора): запоминаем прежнее, чтобы она понимала старые реплики.
+  if ('name' in next) {
+    next.name = cleanName(next.name);
+    if (next.name !== current.name) {
+      next.prevName = current.name;
+      next.nameChosen = true;
+    }
+  }
+  const merged = { ...current, ...next };
   const out = {};
   for (const [k, v] of Object.entries(merged)) {
     if (!SECRETS.includes(k)) out[k] = v;
@@ -137,11 +184,11 @@ function publicView(s) {
     hasApiKey,
     hasNvidiaKey,
     hasFishKey: Boolean(fishKey),
-    ready: s.provider === 'nvidia' ? hasNvidiaKey : hasApiKey,
+    ready: s.provider === 'nvidia' ? hasNvidiaKey : s.provider === 'local' ? Boolean(s.localModel) : hasApiKey,
     // Для проверки инициативы без долгого ожидания: TASI_INITIATIVE_SECONDS=20 npm start.
     // Здесь, а не в settings:get, чтобы значение не терялось после сохранения настроек.
     initiativeSeconds: Number(process.env.TASI_INITIATIVE_SECONDS) || 0,
   };
 }
 
-module.exports = { load, save, publicView, DEFAULTS };
+module.exports = { load, save, publicView, cleanName, DEFAULTS };

@@ -9,3 +9,4 @@ dist/
 *.sqlite
 settings.json
 memory.json
+/.pcctl-test-*/

@@ -9,6 +9,7 @@ const avatar = $('avatar');
 const bubble = $('bubble');
 
 let settings = null;
+const CTL_KEYS = ['pcControl', 'pcOpen', 'pcMinimize', 'pcCloseTab', 'pcCloseWindow', 'pcMove', 'pcOrganize', 'pcMkdir', 'pcStrict', 'pcDelete'];
 let busy = false;
 let currentBotEl = null;
 
@@ -57,16 +58,30 @@ function setBusy(v) {
 // Голос выбирается в настройках: "neural:<id>" — нейросетевой, иначе — имя системного голоса.
 let neuralVoices = [];
 const audioCtx = new AudioContext();
+// Вся озвучка идёт через ttsBus. С него же снимаем громкость того, что она сейчас говорит:
+// это образец для защиты от эха при перебивании (barge ниже) — свой голос из колонок не должен её перебить.
+const ttsBus = audioCtx.createGain();
+ttsBus.connect(audioCtx.destination);
+const ttsTap = audioCtx.createAnalyser();
+ttsTap.fftSize = 2048; // ~43 мс звука при 48 кГц — больше, чем шаг микрофона (32 мс)
+ttsBus.connect(ttsTap);
 
 const tts = {
-  queue: [], // фразы в порядке произнесения: { text, audio: Promise<AudioBuffer|null> }
+  queue: [], // фразы в порядке произнесения: { text, audio: Promise<AudioBuffer|null>, owner }
   pending: '',
   speaking: false,
   generation: 0,
   source: null,
   sources: new Set(), // куски потоковой озвучки, которые звучат или ждут своей очереди
   streams: new Map(), // номер запроса → поток, который ещё приходит
+  synths: new Set(), // номера запросов обычного синтеза, которые ещё идут
   reqSeq: 0,
+  // Что уже сказано вслух (для перебивания): законченные фразы и та, что звучит сейчас.
+  // owner — чей это текст: номер ответа (send) или 'proactive'; у таймера, оповещений и проб голоса — null.
+  said: [],
+  current: null, // { item, kind: 'buffer'|'stream'|'system', t0, dur, chars }
+  held: false, // перебили: звук остановлен, очередь ждёт, чем кончится проверка (barge)
+  startedAt: 0, // когда после тишины зазвучала первая фраза (performance.now())
 
   neuralId() {
     const v = settings?.voice || '';
@@ -85,35 +100,36 @@ const tts = {
   },
 
   // Принимает текст по кускам и озвучивает целыми предложениями, не дожидаясь конца ответа.
-  feed(delta, force = false) {
+  feed(delta, force = false, owner = null) {
     if (!settings?.autoSpeak && !force) return;
     this.pending += delta;
+    this.pendingOwner = owner;
     const re = /[^.!?…\n]*[.!?…\n]+["»)]?\s+/g;
     let m;
     let last = 0;
     while ((m = re.exec(this.pending))) {
-      this.enqueue(m[0]);
+      this.enqueue(m[0], owner);
       last = re.lastIndex;
     }
     this.pending = this.pending.slice(last);
     // Самое начало ответа, а первое предложение длинное: не ждём его конца, озвучиваем часть до запятой.
     // Так первый звук раньше, а интонация на запятой почти не страдает.
-    if (!this.speaking && !this.queue.length && this.pending.length > 70) {
+    if (!this.speaking && !this.held && !this.queue.length && this.pending.length > 70) {
       const cut = this.pending.slice(25).search(/[,;:—–]\s/);
       if (cut !== -1) {
         const at = 25 + cut + 2;
-        this.enqueue(this.pending.slice(0, at));
+        this.enqueue(this.pending.slice(0, at), owner);
         this.pending = this.pending.slice(at);
       }
     }
   },
 
   flush() {
-    if (this.pending.trim()) this.enqueue(this.pending);
+    if (this.pending.trim()) this.enqueue(this.pending, this.pendingOwner);
     this.pending = '';
   },
 
-  enqueue(text) {
+  enqueue(text, owner = null) {
     // Вслух не читаем разметку, метки движений, эмодзи и случайные иероглифы (запасные модели
     // иногда вставляют корейские или китайские буквы посреди слова: голос на них ломается).
     const t = text
@@ -127,13 +143,14 @@ const tts = {
     const id = this.neuralId();
     // Синтез следующей фразы начинается сразу, пока звучит текущая. Fish Audio — потоком.
     const audio = !id ? null : id === 'fish' ? this.stream(t, id) : this.synth(t, id);
-    this.queue.push({ text: t, audio });
-    if (!this.speaking) this.next();
+    this.queue.push({ text: t, audio, owner });
+    if (!this.speaking && !this.held) this.next();
   },
 
   // Озвучка потоком: куски звука копятся в st.bufs, пока до фразы не дошла очередь.
+  // В st.all — все пришедшие куски: если её перебили, а проверка показала, что зря, фразу повторяем с начала.
   stream(text, id) {
-    const st = { stream: true, reqId: ++this.reqSeq, bufs: [], got: false, done: false, failed: false, listener: null };
+    const st = { stream: true, reqId: ++this.reqSeq, bufs: [], all: [], got: false, done: false, failed: false, listener: null };
     this.streams.set(st.reqId, st);
     window.tasi.speakStream(st.reqId, text, id, Number(settings?.speechRate) || 1);
     return st;
@@ -149,8 +166,13 @@ const tts = {
         const buf = audioCtx.createBuffer(1, msg.samples.length, msg.sampleRate);
         buf.copyToChannel(msg.samples instanceof Float32Array ? msg.samples : new Float32Array(msg.samples), 0);
         st.bufs.push(buf);
+        st.all.push(buf);
       }
-      if (msg.mp3) st.bufs.push(await audioCtx.decodeAudioData(new Uint8Array(msg.mp3).slice().buffer));
+      if (msg.mp3) {
+        const buf = await audioCtx.decodeAudioData(new Uint8Array(msg.mp3).slice().buffer);
+        st.bufs.push(buf);
+        st.all.push(buf);
+      }
     } catch {
       // не разобрали — если звука так и не будет, скажем системным голосом
     }
@@ -164,8 +186,11 @@ const tts = {
   },
 
   async synth(text, id) {
+    const reqId = ++this.reqSeq;
+    this.synths.add(reqId);
     try {
-      const { samples, sampleRate, mp3, warning } = await window.tasi.speak(text, id, Number(settings?.speechRate) || 1);
+      const { samples, sampleRate, mp3, warning, cancelled } = await window.tasi.speak(text, id, Number(settings?.speechRate) || 1, reqId);
+      if (cancelled) return null;
       if (warning) setStatus(warning);
       if (mp3) return await audioCtx.decodeAudioData(new Uint8Array(mp3).slice().buffer);
       const buf = audioCtx.createBuffer(1, samples.length, sampleRate);
@@ -173,10 +198,15 @@ const tts = {
       return buf;
     } catch {
       return null; // не вышло — скажем системным голосом
+    } finally {
+      this.synths.delete(reqId);
     }
   },
 
   async next() {
+    if (this.current) this.said.push({ owner: this.current.item.owner, text: this.current.item.text });
+    this.current = null;
+    if (this.held) return;
     const item = this.queue.shift();
     if (!item) {
       this.speaking = false;
@@ -185,8 +215,10 @@ const tts = {
       return;
     }
     const gen = this.generation;
+    if (!this.speaking) this.startedAt = performance.now();
     this.speaking = true;
     avatar.classList.add('speaking');
+    this.current = { item, kind: 'wait', t0: null, dur: 0, chars: 0 };
     if (item.audio?.stream) return this.playStream(item.audio, item.text);
     const buf = item.audio ? await item.audio : null;
     if (gen !== this.generation) return; // озвучку остановили, пока шёл синтез
@@ -202,6 +234,8 @@ const tts = {
     let playing = 0;
     let first = true;
     let finished = false;
+    const cur = this.current;
+    cur.kind = 'stream';
     if (audioCtx.state === 'suspended') audioCtx.resume();
     const finish = () => {
       if (finished || gen !== this.generation) return;
@@ -217,8 +251,10 @@ const tts = {
         const start = Math.max(audioCtx.currentTime + 0.03, at);
         const src = audioCtx.createBufferSource();
         src.buffer = buf;
-        src.connect(audioCtx.destination);
+        src.connect(ttsBus);
         src.start(start);
+        if (cur.t0 == null) cur.t0 = start;
+        cur.dur += buf.duration;
         at = start + buf.duration;
         playing++;
         this.sources.add(src);
@@ -244,7 +280,8 @@ const tts = {
     window.tasi.character.say({ ...window.lipsync.lipTrack(buf), delay, emotion: emotionOf(text) });
     const src = audioCtx.createBufferSource();
     src.buffer = buf;
-    src.connect(audioCtx.destination);
+    src.connect(ttsBus);
+    if (this.current) Object.assign(this.current, { kind: 'buffer', t0: audioCtx.currentTime, dur: buf.duration });
     src.onended = () => {
       if (this.source === src) {
         this.source = null;
@@ -269,19 +306,21 @@ const tts = {
     };
     this.utterance = u; // держим ссылку: иначе Chromium может потерять onend
     window.tasi.character.say({ fake: true, emotion: emotionOf(text) }); // пока голос не назвал слово, рот просто шевелится
+    const cur = this.current;
+    if (cur) Object.assign(cur, { kind: 'system', chars: 0 });
     // Системный голос сообщает начало каждого слова: губы складываются по буквам этого слова.
     u.onboundary = (e) => {
       if (gen !== this.generation || e.name === 'sentence') return;
+      if (cur) cur.chars = e.charIndex + (e.charLength || 0); // для перебивания: до сюда уже сказано
       const w = text.slice(e.charIndex, e.charIndex + (e.charLength || 40)).match(/^[\p{L}-]+/u)?.[0];
       if (w) window.tasi.character.say(window.lipsync.wordTrack(w, u.rate));
     };
     speechSynthesis.speak(u);
   },
 
-  stop() {
+  // Мгновенно замолчать: всё, что звучит или поставлено звучать, обрывается.
+  silence() {
     this.generation++;
-    for (const reqId of this.streams.keys()) window.tasi.speakCancel(reqId);
-    this.streams.clear();
     for (const src of this.sources) {
       try {
         src.stop();
@@ -290,8 +329,6 @@ const tts = {
       }
     }
     this.sources.clear();
-    this.queue = [];
-    this.pending = '';
     speechSynthesis.cancel();
     if (this.source) {
       const src = this.source;
@@ -302,9 +339,80 @@ const tts = {
         // уже остановлен
       }
     }
+  },
+
+  stop() {
+    this.silence();
+    for (const reqId of [...this.streams.keys(), ...this.synths]) window.tasi.speakCancel(reqId);
+    this.streams.clear();
+    this.synths.clear();
+    this.queue = [];
+    this.pending = '';
+    this.said = [];
+    this.current = null;
+    this.held = false;
+    this.pendingOwner = null;
     if (this.speaking) listen.spoke();
     this.speaking = false;
     avatar.classList.remove('speaking');
+  },
+
+  // Её перебили: звук обрывается сразу, но очередь и синтез остаются — если окажется, что это было
+  // не слово человека (эхо, шум), release() продолжит с той же фразы. Возвращает, что успела сказать.
+  hold() {
+    if (this.held) return;
+    const cur = this.current;
+    const owner = cur?.item.owner ?? this.queue[0]?.owner ?? this.pendingOwner ?? null;
+    this.heldSpoken = { owner, text: this.spoken(owner), sentence: this.nearText() };
+    this.silence();
+    if (cur) {
+      if (cur.item.audio?.stream) cur.item.audio.bufs = cur.item.audio.all.slice(); // повтор с начала фразы
+      this.queue.unshift(cur.item);
+    }
+    this.current = null;
+    this.held = true;
+    this.speaking = false;
+    avatar.classList.remove('speaking');
+    return this.heldSpoken;
+  },
+
+  release() {
+    if (!this.held) return;
+    this.held = false;
+    if (this.queue.length) this.next();
+    else listen.spoke();
+  },
+
+  // Что из текста owner уже прозвучало: законченные фразы и начало той, что звучит сейчас.
+  spoken(owner) {
+    if (owner == null) return '';
+    const parts = this.said.filter((s) => s.owner === owner).map((s) => s.text);
+    const cur = this.current;
+    if (cur && cur.item.owner === owner) parts.push(this.partOf(cur));
+    return parts.join(' ').trim();
+  },
+
+  partOf(cur) {
+    const text = cur.item.text;
+    let n = 0;
+    if (cur.kind === 'system') n = cur.chars;
+    else if (cur.t0 != null) {
+      const elapsed = audioCtx.currentTime - cur.t0 - (audioCtx.outputLatency || 0);
+      // Поток ещё приходит — полную длину не знаем: оцениваем по ~14 буквам в секунду.
+      const total = cur.kind === 'stream' && !cur.item.audio.done ? Math.max(cur.dur, text.length / 14) : cur.dur;
+      n = total > 0 ? Math.round((Math.max(0, elapsed) / total) * text.length) : 0;
+    }
+    if (n <= 0) return '';
+    if (n >= text.length) return text;
+    // Слово, которое уже начала произносить, считаем сказанным.
+    const end = text.slice(n).search(/[^\p{L}\p{N}-]/u);
+    return text.slice(0, end === -1 ? text.length : n + end);
+  },
+
+  // Текст вокруг того, что звучит сейчас: с ним сверяем распознанное (не её ли это голос из колонок).
+  nearText() {
+    const last = this.said.at(-1)?.text || '';
+    return [last, this.current?.item.text || '', this.queue[0]?.text || ''].join(' ');
   },
 };
 
@@ -343,13 +451,14 @@ new MutationObserver(() => {
 
 window.tasi.onDelta((delta) => {
   // После «Нового разговора» старый ответ уже убран с экрана — его куски игнорируем.
-  if (!currentBotEl || !currentBotEl.isConnected) return;
+  // После перебивания — тоже: ответ обрезан там, где она замолчала.
+  if (!currentBotEl || !currentBotEl.isConnected || replyCut) return;
   currentBotEl.textContent += delta;
   if (currentBotEl.textContent.length === delta.length) avatar.classList.remove('thinking');
   showBubble(currentBotEl.textContent);
   log.scrollTop = log.scrollHeight;
   // Проверяем и autoSpeak: если выключили озвучку посреди ответа, остаток не читаем.
-  if (speakReply && settings.autoSpeak) tts.feed(delta, true);
+  if (speakReply && settings.autoSpeak) tts.feed(delta, true, replyOwner);
 });
 
 // Компаньон ищет в интернете: строка «Ищу: …» над ответом, потом — ссылки-источники.
@@ -511,6 +620,72 @@ window.tasi.pc.onTimer((text) => {
   }
 });
 
+// Строгий режим: она заметила, что человек отвлёкся. Предупреждение с отсчётом и кнопкой «Стоп»;
+// отменить можно и словом «стоп» (текстом или голосом, без имени), Esc или кликом по персонажу.
+const FOCUS_STOP = /^(стоп|стой|хватит|не надо|не трогай|отмена|отмени|подожди|погоди|это по делу|я работаю|нет)([\s,.!]|$)/i;
+const focusCard = {
+  pending: null, // { id, el, timer }
+
+  sayAloud(text) {
+    if (!settings.autoSpeak || settings.mode === 'quiet') return;
+    tts.feed(text + ' ', true);
+    tts.flush();
+  },
+
+  warn(ev) {
+    this.finish();
+    const el = document.createElement('div');
+    el.className = 'msg bot focus-warn';
+    el.innerHTML = '<div class="focus-text"></div>';
+    el.querySelector('.focus-text').textContent = ev.text;
+    log.appendChild(el);
+    showBubble(ev.text);
+    this.sayAloud(ev.text);
+    if (ev.seconds > 0) {
+      el.insertAdjacentHTML('beforeend', '<div class="focus-count"></div><div class="focus-bar"></div><button type="button">Стоп, это по делу</button>');
+      const count = el.querySelector('.focus-count');
+      const bar = el.querySelector('.focus-bar');
+      const end = Date.now() + ev.seconds * 1000;
+      const tick = () => {
+        const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+        count.textContent = `${ev.actionLabel} через ${left} с`;
+        bar.style.transform = `scaleX(${left / ev.seconds})`;
+      };
+      tick();
+      el.querySelector('button').addEventListener('click', () => this.cancel());
+      this.pending = { id: ev.id, el, timer: setInterval(tick, 250) };
+      if (!expanded) setExpanded(true);
+    }
+    log.scrollTop = log.scrollHeight;
+  },
+
+  cancel() {
+    if (this.pending) window.tasi.focus.cancel();
+  },
+
+  // Отсчёт кончился или отменён: убираем кнопку и полоску, итог — отдельной репликой.
+  finish(id) {
+    if (!this.pending || (id && this.pending.id !== id)) return;
+    clearInterval(this.pending.timer);
+    this.pending.el.classList.add('over');
+    const count = this.pending.el.querySelector('.focus-count');
+    if (count) count.remove();
+    this.pending = null;
+  },
+
+  done(ev) {
+    this.finish(ev.id);
+    addMessage('bot', ev.text);
+    this.sayAloud(ev.text);
+  },
+};
+window.tasi.focus.onWarn((ev) => focusCard.warn(ev));
+window.tasi.focus.onDone((ev) => focusCard.done(ev));
+window.tasi.focus.onInfo((text) => {
+  addMessage('bot', text);
+  focusCard.sayAloud(text);
+});
+
 // Клод закончил работу (новый PR на GitHub): короткий звоночек и фраза вслух — даже без «Озвучивать ответы»,
 // чтобы было слышно поверх аниме.
 function chime() {
@@ -545,10 +720,26 @@ window.tasi.onGithub(async (text) => {
 
 // Озвучивать ли текущий ответ. В тихом режиме вслух отвечаем, только если к компаньону обратились голосом.
 let speakReply = false;
+// Номер текущего ответа: так озвучка знает, чей текст звучит, и при перебивании правится именно он.
+let replySeq = 0;
+let replyOwner = null;
+let replyCut = false; // ответ перебили: дальнейшие куски не показываем
+let replyVoice = false; // вопрос задан голосом (кнопкой микрофона): пока она отвечает, микрофон слушает перебивание
+let lastMeEl = null;
+let replyEls = {}; // номер ответа → его сообщение в чате (чтобы обрезать, если перебили)
+let lastAsked = ''; // текст последнего вопроса: если её перебили до первого слова, новая фраза его дополнит
 
 async function send(text, viaVoice = false, handsFree = false) {
   text = text.trim();
   if (!text) return;
+  if (focusCard.pending && FOCUS_STOP.test(text.replace(/^[\s,.!?…-]+/, ''))) {
+    if (!viaVoice) {
+      input.value = '';
+      autoGrow();
+    }
+    focusCard.cancel();
+    return;
+  }
   if (confirmCard.pending) {
     if (!viaVoice) {
       input.value = '';
@@ -563,8 +754,12 @@ async function send(text, viaVoice = false, handsFree = false) {
   if (busy) return;
   tts.stop();
   speakReply = Boolean(settings.autoSpeak) && (settings.mode !== 'quiet' || viaVoice);
+  replyOwner = ++replySeq;
+  replyCut = false;
+  replyVoice = viaVoice;
+  lastAsked = text;
   noteActivity(true);
-  addMessage('me', text);
+  lastMeEl = addMessage('me', text);
   // Голосом можно говорить, пока в поле лежит недописанный текст: его не стираем.
   if (!viaVoice) {
     input.value = '';
@@ -574,15 +769,16 @@ async function send(text, viaVoice = false, handsFree = false) {
   setStatus('думает…');
   avatar.classList.add('thinking');
   currentBotEl = addMessage('bot pending', '');
+  replyEls = { proactive: replyEls.proactive, [replyOwner]: currentBotEl };
   bubble.classList.add('pending');
   try {
     const res = await window.tasi.send(text);
     // Последние куски ответа иногда приходят позже итога и теряются: дописываем их из итога.
     const shown = currentBotEl.textContent;
-    if (res.text && res.text.length > shown.length && res.text.startsWith(shown)) {
+    if (!replyCut && res.text && res.text.length > shown.length && res.text.startsWith(shown)) {
       currentBotEl.textContent = res.text;
       showBubble(res.text);
-      if (speakReply && settings.autoSpeak) tts.feed(res.text.slice(shown.length), true);
+      if (speakReply && settings.autoSpeak) tts.feed(res.text.slice(shown.length), true, replyOwner);
     }
     tts.flush();
     if (res.aborted && !currentBotEl.textContent) currentBotEl.remove();
@@ -591,7 +787,7 @@ async function send(text, viaVoice = false, handsFree = false) {
       settings = await window.tasi.getSettings();
       applySettings();
       setStatus(`модель NVIDIA заменена на ${res.modelChanged}`);
-    } else {
+    } else if (barge.state !== 'capture') {
       setStatus('готова к разговору');
     }
     // Ответили на фразу, сказанную без кнопки: ещё немного слушаем без имени.
@@ -667,6 +863,7 @@ const mic = {
       if (initiative.running) await initiative.cancel();
       if (busy && !confirmCard.pending) return;
       noteActivity();
+      barge.cancel();
       tts.stop();
       try {
         this.stream = await navigator.mediaDevices.getUserMedia({
@@ -815,7 +1012,8 @@ const listen = {
     this.stream.getAudioTracks().forEach((t) => (t.onended = () => this.restart()));
     this.ctx = new AudioContext({ sampleRate: 16000 });
     const src = this.ctx.createMediaStreamSource(this.stream);
-    this.node = this.ctx.createScriptProcessor(2048, 1, 1); // ~0,13 с звука за раз: конец фразы замечаем быстрее
+    // 32 мс звука за раз: перебивание замечаем быстро (при 0,13 с столько же добавлялось бы к задержке).
+    this.node = this.ctx.createScriptProcessor(barge.FRAME, 1, 1);
     this.node.onaudioprocess = (e) => this.onAudio(e.inputBuffer.getChannelData(0));
     const mute = this.ctx.createGain();
     mute.gain.value = 0; // без выхода на динамики обработчик не вызывается, но слышать себя не нужно
@@ -853,6 +1051,8 @@ const listen = {
   },
 
   onAudio(samples) {
+    // Пока она говорит или думает, звук смотрит перебивание; после него оно же отправляет фразу дальше.
+    if (barge.frame(samples)) return;
     if (this.gated()) {
       this.dirty = true;
       if (this.speech) {
@@ -870,6 +1070,8 @@ const listen = {
 
   // Компаньон договорил: эхо его голоса ещё может прийти в микрофон.
   spoke() {
+    // Она договорила, синтез свободен: заранее готовим «угу», чтобы потом не опаздывало и не тормозило ответы.
+    if (this.convo && settings.backchannel !== false) backchannel.WORDS.forEach((w) => backchannel.clip(w));
     this.quietUntil = Date.now() + ECHO_TAIL_MS;
     if (this.followUntil === Infinity) this.followUntil = Date.now() + ECHO_TAIL_MS + this.windowMs();
   },
@@ -900,6 +1102,10 @@ const listen = {
 
   heard({ text, named, startedAt }) {
     if (!this.stream || this.gated()) return;
+    if (focusCard.pending) {
+      const bare = text.replace(new RegExp(`(^|[\\s,.!?])${escapeRe(settings.name)}(?=[\\s,.!?]|$)`, 'giu'), ' ').replace(/^[\s,.!?…-]+/, '');
+      if (FOCUS_STOP.test(bare)) return focusCard.cancel();
+    }
     if (confirmCard.pending) {
       confirmCard.answerText(text.replace(new RegExp(`(^|[\\s,.!?])${escapeRe(settings.name)}(?=[\\s,.!?]|$)`, 'giu'), ' ').trim());
       return;
@@ -908,6 +1114,11 @@ const listen = {
     if (!named && !followUp) return; // говорили не с компаньоном
     // В беседе слушаем без имени, поэтому отсекаем то, что на речь не похоже: обрывки без слов.
     if (!named && (text.match(/\p{L}/gu) || []).length < 2) return;
+    this.take(text);
+  },
+
+  // Фраза точно обращена к компаньону: прощание заканчивает беседу, остальное — сообщение.
+  take(text) {
     const bare = text.replace(new RegExp(`(^|[\\s,.!?])${escapeRe(settings.name)}(?=[\\s,.!?]|$)`, 'giu'), ' ')
       .replace(/^[\s,.!?…-]+/, '');
     if (GOODBYE.test(bare)) {
@@ -963,11 +1174,512 @@ window.tasi.listen.onSpeech((v) => {
 });
 window.tasi.listen.onTranscribing((v) => {
   if (v && mic.active && !mic.transcribing) mic.wait(); // человек замолчал, фраза ушла на распознавание
+  if (v && barge.state === 'capture') setStatus('распознаю речь…');
   listen.transcribing = v;
   listen.render();
 });
-window.tasi.listen.onHeard((h) => (h.mic ? mic.heard(h) : listen.heard(h)));
+window.tasi.listen.onHeard((h) => (h.mic && barge.state === 'capture' ? barge.heard(h) : h.mic ? mic.heard(h) : listen.heard(h)));
+
+// Короткие реакции слушателя: человек задумался посреди долгой мысли, она тихо отвечает «угу» или «понимаю».
+// Когда и какое слово — решает src/listen.js; здесь только: обращаются ли к ней и можно ли сейчас звучать.
+// Звук синтезируется один раз на голос и потом берётся из памяти; не успел — в этот раз промолчим.
+const backchannel = {
+  clips: new Map(), // 'голос|скорость|слово' → Promise<AudioBuffer|null>
+  WORDS: ['угу', 'ага', 'м-м', 'понимаю', 'м-м, понимаю', 'ого', 'интересно'],
+
+  clip(word) {
+    const id = tts.neuralId(); // системный голос Windows на «угу» звучит неестественно — без реакций
+    if (!id) return null;
+    const key = `${id}|${settings.speechRate}|${word}`;
+    if (!this.clips.has(key)) {
+      const p = tts.synth(word, id);
+      p.then((buf) => buf || this.clips.delete(key)); // не вышло — попробуем в другой раз
+      this.clips.set(key, p);
+    }
+    return this.clips.get(key);
+  },
+
+  async play({ word, named }) {
+    if (settings?.backchannel === false || !listen.stream || listen.gated() || tts.speaking) return;
+    if (!named && !(listen.convo || Date.now() <= listen.followUntil)) return; // говорят не с ней
+    const buf = await Promise.race([this.clip(word), new Promise((r) => setTimeout(r, 150))]);
+    if (!buf || listen.gated() || tts.speaking) return;
+    const src = audioCtx.createBufferSource();
+    const gain = audioCtx.createGain();
+    gain.gain.value = 0.7; // тише ответа: это фон, а не реплика
+    src.buffer = buf;
+    src.connect(gain).connect(audioCtx.destination);
+    src.start();
+    window.tasi.listen.echo(buf.duration * 1000);
+  },
+};
+window.tasi.listen.onReact((r) => backchannel.play(r));
 setInterval(() => listen.tick(), 1000);
+
+// ---------- перебивание голосом (barge-in) ----------
+// Пока компаньон говорит или думает над ответом, микрофон слушает, не заговорил ли человек. Как только
+// да — голос обрывается сразу, а фраза человека записывается с самого начала (с запасом до начала речи)
+// и идёт обычным путём: распознавание с пробным текстом во время паузы, ответ потоком.
+//
+// Главная трудность — её собственный голос из колонок. Защита в несколько слоёв:
+// 1) эхоподавление Chromium (echoCancellation) убирает большую часть её голоса из микрофона;
+// 2) громкость микрофона сравниваем с тем, что она говорит прямо сейчас (ttsTap): нужно быть громче
+//    выученного уровня эха на MARGIN_DB. Так же — со звуком компьютера, если включено «Слышать звук
+//    компьютера» (loopback): аниме из колонок её не перебивает. Первые START_IGNORE_MS после начала
+//    речи не слушаем вовсе: эхоподавление в это время ещё подстраивается;
+// 3) громче порога должно быть SUSTAIN кадров (~160 мс), и это должна быть речь по Silero VAD,
+//    а не стук, кашель или музыка;
+// 4) через VERIFY_MS начало фразы распознаётся: если слов нет или это её же слова — это было эхо,
+//    и она продолжает с той же фразы. Ответ ИИ и синтез отменяются только после этой проверки,
+//    а звук обрывается сразу.
+const STOP_WORDS = /^(стоп|стой|хватит|замолчи|помолчи|тихо|тише|подожди|погоди|тс+|секунду|минутку)[\s,.!…]*$/i;
+
+const dbOf = (x) => {
+  let s = 0;
+  for (let i = 0; i < x.length; i++) s += x[i] * x[i];
+  return 10 * Math.log10(s / x.length + 1e-12);
+};
+const tapDb = (an) => {
+  const b = an.buf || (an.buf = new Float32Array(an.fftSize));
+  an.getFloatTimeDomainData(b);
+  return dbOf(b);
+};
+const dbAdd = (...xs) => 10 * Math.log10(xs.reduce((s, d) => s + 10 ** (d / 10), 0) + 1e-12);
+// Громкость остатка: всё минус её голос. Если остаток слабее десятой части — его нет.
+const dbSub = (a, b) => {
+  const p = 10 ** (a / 10) - 10 ** (b / 10);
+  return p > 0.1 * 10 ** (a / 10) ? 10 * Math.log10(p) : -100;
+};
+const pct = (xs, q) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))];
+};
+const wordsOf = (t) => (String(t).toLowerCase().replace(/ё/g, 'е').match(/\p{L}+/gu) || []);
+
+// Где в тексте ответа кончается сказанное вслух (в озвучке нет разметки и меток движений). Как в src/chat.js.
+function spokenEnd(full, spoken) {
+  const norm = (c) => c.toLowerCase().replace('ё', 'е');
+  const isWord = (c) => /[\p{L}\p{N}]/u.test(c);
+  let i = 0;
+  let end = 0;
+  let misses = 0;
+  for (const ch of spoken) {
+    if (!isWord(ch)) continue;
+    const limit = Math.min(full.length, i + 40);
+    let j = i;
+    while (j < limit && norm(full[j]) !== norm(ch)) j++;
+    if (j >= limit) {
+      if (i >= full.length || ++misses > 8) break;
+      continue;
+    }
+    misses = 0;
+    i = j + 1;
+    end = i;
+  }
+  while (end < full.length && isWord(full[end])) end++;
+  return end;
+}
+
+const barge = {
+  FRAME: 512, // кадр микрофона: 32 мс при 16 кГц
+  WINDOW: 7, // последние кадры, по которым решаем (224 мс)
+  SUSTAIN: 4, // из них громче порога: в речи между слогами есть провалы, поэтому не все подряд
+  MARGIN_DB: 9, // настолько громче ожидаемого эха
+  FLOOR_DB: 12, // настолько громче фона комнаты
+  MIN_DB: -50, // тише этого — точно не речь у микрофона
+  REF_FRAMES: 10, // пока задержка эха неизвестна, сравниваем с самым громким её звуком за 320 мс
+  MAX_LAG: 10, // задержка колонки → микрофон, которую ищем (до 320 мс)
+  PRE_ROLL_MS: 250, // столько звука до начала речи добавляем к фразе, чтобы не потерять первый слог
+  START_IGNORE_MS: 150,
+  VERIFY_MS: 450,
+  RING_MS: 4000,
+
+  state: 'idle', // idle | capture (перебили: записываем фразу человека)
+  ring: [], // последние кадры микрофона { t, x }
+  hist: [], // по кадрам: громкость микрофона, её голоса и звука компьютера, порог { t, db, tts, loop, ref, thr, hit }
+  frames: 0,
+  lag: null, // на сколько кадров её голос запаздывает в микрофоне (по совпадению громкости)
+  onset: null,
+  vad: false, // Silero в главном процессе: слышна речь
+  vadOn: false,
+  floor: -60, // фон комнаты, дБ
+  extra: 0, // добавка к запасу после ложного срабатывания на эхо (понемногу уходит)
+  learnUntil: 0,
+  learned: { tts: [], loop: [], sys: [], k: [] },
+  // Выученное: эхо её голоса относительно того, что она говорит (gTts), эхо звука компьютера
+  // относительно loopback (gLoop), громкость системного голоса Windows в микрофоне (sysEcho — для него
+  // нет образца звука) и громкость её голоса в loopback (kLoop). Не храним между запусками: колонки,
+  // наушники и микрофон меняются, а выучить заново — полсекунды её речи. Начальные значения осторожные.
+  DEFAULTS: { gTts: -6, gLoop: -6, sysEcho: -25, kLoop: 0 },
+  cal: null,
+  stats: [], // для замеров: когда началась речь, когда сработало, чем кончилась проверка
+  merge: '',
+
+  init() {
+    this.relearn();
+    window.tasi.barge.onVad((v) => (this.vad = v));
+    // Сменили наушники, колонки или микрофон — эхо стало другим.
+    navigator.mediaDevices.addEventListener('devicechange', () => this.relearn());
+    setInterval(() => this.sync(), 250);
+  },
+
+  relearn() {
+    this.cal = { ...this.DEFAULTS };
+    this.learned = { tts: [], loop: [], sys: [], k: [] };
+    this.lag = null;
+  },
+
+  // Слушать ли перебивание прямо сейчас.
+  armed() {
+    if (settings?.bargeIn === false || this.state !== 'idle') return false;
+    if (mic.active || mic.starting || mic.transcribing) return false;
+    if (tts.speaking) return true;
+    // Думает над ответом, который скажет вслух: можно поправить или дополнить вопрос.
+    return busy && speakReply && !initiative.running && !confirmCard.pending;
+  },
+
+  // Кадр микрофона (из «Всегда слушать» или своего потока). true — кадр забрали (пишем фразу человека).
+  frame(samples) {
+    const x = new Float32Array(samples);
+    const now = performance.now();
+    this.ring.push({ t: now, x });
+    while (now - this.ring[0].t > this.RING_MS) this.ring.shift();
+    if (this.state === 'capture') {
+      window.tasi.listen.audio(x);
+      return true;
+    }
+    this.analyse(x, now);
+    return this.state === 'capture'; // только что перебили: этот кадр уже ушёл в фразу вместе с запасом
+  },
+
+  analyse(x, now) {
+    const h = { t: now, db: dbOf(x), tts: tapDb(ttsTap), loop: ears.tap ? tapDb(ears.tap) : -100, hit: false };
+    const H = this.hist;
+    H.push(h);
+    if (H.length > 300) H.shift();
+    const n = H.length;
+    // Её голос в тот момент, когда он мог дойти до микрофона: по найденной задержке (±1 кадр)
+    // или, пока она неизвестна, самое громкое за последние 320 мс.
+    const [from, to] = this.lag == null ? [n - 1 - this.REF_FRAMES, n - 1] : [n - 2 - this.lag, n - this.lag];
+    let refTts = -100;
+    for (let i = Math.max(0, from); i <= Math.min(n - 1, to); i++) refTts = Math.max(refTts, H[i].tts);
+    let refLoop = -100;
+    for (let i = Math.max(0, n - 1 - this.REF_FRAMES); i < n; i++) refLoop = Math.max(refLoop, H[i].loop);
+    const c = this.cal;
+    const sys = tts.current?.kind === 'system';
+    // В loopback есть и её голос, но его уже убрало эхоподавление: считаем только остальной звук.
+    const ownLoop = refTts > -90 ? refTts + c.kLoop : -100;
+    const otherLoop = refLoop > -90 ? dbSub(refLoop, ownLoop) : -100;
+    const echo = dbAdd(
+      refTts > -90 ? refTts + c.gTts : -100,
+      otherLoop > -90 ? otherLoop + c.gLoop : -100,
+      sys && !ears.tap ? c.sysEcho : -100 // системный голос Windows: образца нет, только выученная громкость
+    );
+    const thr = Math.max(this.floor + this.FLOOR_DB, echo + this.MARGIN_DB + this.extra, this.MIN_DB);
+    const armed = this.armed();
+    const early = tts.speaking && now - tts.startedAt < this.START_IGNORE_MS;
+    Object.assign(h, { ref: refTts, refLoop, thr, hit: h.db > thr && !early });
+    let count = 0;
+    for (let i = Math.max(0, n - this.WINDOW); i < n; i++) count += H[i].hit ? 1 : 0;
+    if (!count) this.onset = null;
+    else if (h.hit && this.onset == null) this.onset = now - this.FRAME / 16;
+    if (!count && now > this.learnUntil) this.learn(h, sys);
+    if (++this.frames % 31 === 0) this.findLag(); // раз в секунду
+    this.extra = Math.max(0, this.extra - 0.002);
+    this.last = { db: h.db, thr, echo, refTts, refLoop };
+    if (!armed) {
+      if (this.vadOn) window.tasi.barge.reset();
+      this.vadOn = this.vad = false;
+      this.loudAt = this.vadAt = 0;
+      return;
+    }
+    window.tasi.barge.audio(x);
+    this.vadOn = true;
+    // Громкость и VAD видят короткое слово («Стоп!») в немного разные моменты: VAD подтверждает речь
+    // через ~150 мс от её начала, когда громкий слог может уже кончиться. Поэтому хватает, чтобы оба
+    // условия выполнились в пределах 250 мс друг от друга.
+    if (count >= this.SUSTAIN) this.loudAt = now;
+    if (this.vad) this.vadAt = now;
+    if (now - (this.loudAt || 0) < 250 && now - (this.vadAt || 0) < 250 && count) this.trigger(now);
+  },
+
+  // Учимся только на кадрах, где человек точно не говорит (рядом нет ни одного громкого кадра).
+  learn(h, sys) {
+    const L = this.learned;
+    const c = this.cal;
+    this.floor += h.db < this.floor ? 0.3 * (h.db - this.floor) : 0.05; // фон: вниз быстро, вверх ~1,5 дБ/с
+    this.floor = Math.max(-90, this.floor);
+    if (h.ref > -60) {
+      this.add(L.tts, h.db - h.ref);
+      if (h.refLoop > -90) this.add(L.k, h.refLoop - h.ref, 300);
+    } else if (h.refLoop > -60) this.add(L.loop, h.db - h.refLoop);
+    if (sys && !ears.tap) this.add(L.sys, h.db, 150);
+    this.recal();
+  },
+
+  add(arr, v, max = 200) {
+    arr.push(v);
+    if (arr.length > max) arr.shift();
+  },
+
+  // Уровни эха — 90-й процентиль: почти всё её эхо тише порога, а порог ещё на MARGIN_DB выше.
+  recal() {
+    const L = this.learned;
+    const c = this.cal;
+    if (L.tts.length >= 15) c.gTts = Math.min(10, pct(L.tts, 0.9));
+    if (L.k.length >= 15) c.kLoop = pct(L.k, 0.2);
+    if (L.loop.length >= 15) c.gLoop = Math.min(10, pct(L.loop, 0.9));
+    if (L.sys.length >= 15) c.sysEcho = pct(L.sys, 0.9);
+  },
+
+  // Задержку эха ищем по тому, при каком сдвиге громкость микрофона лучше всего повторяет её голос.
+  // С хорошим эхоподавлением совпадения почти нет — тогда остаётся сравнение с максимумом за 320 мс.
+  findLag() {
+    const H = this.hist;
+    let best = null;
+    let bestR = 0.4;
+    for (let L = 0; L <= this.MAX_LAG; L++) {
+      let k = 0;
+      let sx = 0;
+      let sy = 0;
+      let sxx = 0;
+      let syy = 0;
+      let sxy = 0;
+      for (let i = L; i < H.length; i++) {
+        const r = H[i - L].tts;
+        if (r < -60 || H[i].hit) continue;
+        const m = H[i].db;
+        k++;
+        sx += r;
+        sy += m;
+        sxx += r * r;
+        syy += m * m;
+        sxy += r * m;
+      }
+      if (k < 60) return; // мало её речи — пока не знаем
+      const cov = sxy / k - (sx / k) * (sy / k);
+      const R = cov / Math.sqrt(Math.max(1e-9, (sxx / k - (sx / k) ** 2) * (syy / k - (sy / k) ** 2)));
+      if (R > bestR) (bestR = R), (best = L);
+    }
+    if (best !== this.lag) {
+      this.lag = best;
+      this.learned.tts = []; // уровни считались при другом сравнении
+    }
+  },
+
+  // Человек заговорил: голос обрывается сразу, фраза пишется с запасом до начала речи.
+  trigger(now) {
+    const onset = this.onset ?? now - 200;
+    const wasSpeaking = tts.speaking;
+    const sys = tts.current?.kind === 'system';
+    const held = tts.hold() || tts.heldSpoken || {};
+    const stopAt = performance.now();
+    // Вопрос «Да / Нет» перед действием не прерываем: ответ ждёт человека, фраза уйдёт ответом на него.
+    const owner = confirmCard.pending ? null : held.owner ?? (busy && !initiative.running ? replyOwner : null);
+    this.trig = { onset, owner, spoken: held.text || '', sentence: held.sentence || '', wasSpeaking, sys };
+    this.trig.echoRisk = wasSpeaking || this.last.echo > this.floor;
+    // Насколько уверенно громче порога: если еле-еле, при проверке строже сверяем с её словами.
+    this.trig.margin = Math.max(...this.hist.slice(-this.WINDOW).map((f) => f.db - f.thr));
+    this.state = 'capture';
+    this.confirmed = false;
+    window.tasi.barge.reset();
+    this.vadOn = this.vad = false;
+    window.tasi.listen.reset(true); // одна фраза, без отсечки «обрывков» в начале
+    window.tasi.listen.audio(this.since(onset - this.PRE_ROLL_MS));
+    avatar.classList.add('listening');
+    setStatus('слушаю…');
+    this.verifyTimer = setTimeout(() => this.verify(0), this.VERIFY_MS);
+    this.giveUp = setTimeout(() => this.state === 'capture' && this.reject('нет фразы'), 30000);
+    this.stats.push({ onset, detect: now, stop: stopAt, wasSpeaking, ...this.last, verdict: '' });
+    if (this.stats.length > 50) this.stats.shift();
+  },
+
+  // Звук микрофона с момента t (performance.now()).
+  since(t) {
+    const frames = this.ring.filter((f) => f.t > t);
+    const out = new Float32Array(frames.reduce((s, f) => s + f.x.length, 0));
+    let o = 0;
+    for (const f of frames) (out.set(f.x, o), (o += f.x.length));
+    return out;
+  },
+
+  // Слова человека, эхо её голоса или шум.
+  judge(text) {
+    if ((String(text).match(/\p{L}/gu) || []).length < 2) return 'empty';
+    if (this.trig.echoRisk) {
+      // Её ли это слова (эхо из колонок)? Сравниваем начала слов: распознанное эхо искажено («Знай» вместо
+      // «Знаешь»). Если громкость была еле выше порога, хватает совпадения по трём буквам и половины слов.
+      const loose = this.trig.margin < 6;
+      const key = (w) => w.slice(0, loose ? 3 : 4);
+      const own = new Set(wordsOf(`${this.trig.sentence} ${this.trig.spoken.slice(-200)}`).map(key));
+      const long = wordsOf(text).filter((w) => w.length >= 3);
+      const mine = long.filter((w) => own.has(key(w))).length;
+      if (long.length && mine / long.length >= (loose ? 0.5 : 0.75)) return 'echo';
+    }
+    return 'speech';
+  },
+
+  // Проверка по началу фразы: распознаём то, что уже записано.
+  async verify(tries) {
+    if (this.state !== 'capture' || this.confirmed) return;
+    const audio = this.since(this.trig.onset - 150);
+    let text = '';
+    try {
+      text = await window.tasi.transcribe(audio);
+    } catch {
+      // не распознали — решим по следующей попытке или по концу фразы
+    }
+    if (this.state !== 'capture' || this.confirmed) return;
+    const v = this.judge(text);
+    const st = this.stats.at(-1);
+    if (st) st.verifyText = text;
+    if (v === 'speech') return this.confirm();
+    if (v === 'echo') return this.reject('эхо');
+    if (tries < 2) this.verifyTimer = setTimeout(() => this.verify(tries + 1), 350);
+    else this.reject('шум');
+  },
+
+  // Точно перебили: ответ и синтез отменяем, в истории и в чате — только сказанное.
+  confirm() {
+    if (this.confirmed) return;
+    this.confirmed = true;
+    clearTimeout(this.verifyTimer);
+    const { owner, spoken } = this.trig;
+    const nothing = !spoken.trim();
+    tts.stop();
+    speakReply = false;
+    if (owner != null) {
+      if (owner === replyOwner) replyCut = true;
+      const drop = nothing && owner !== 'proactive';
+      window.tasi.interrupt(spoken, drop);
+      this.cutMessage(owner, spoken, drop);
+      // Не успела сказать ни слова: новая фраза дополняет вопрос («…а в Москве?»).
+      if (drop && owner === replyOwner) this.merge = lastAsked;
+    }
+    const st = this.stats.at(-1);
+    if (st) Object.assign(st, { verdict: 'перебил', confirmAt: performance.now(), spoken });
+  },
+
+  cutMessage(owner, spoken, drop) {
+    const el = replyEls[owner];
+    if (!el?.isConnected) return;
+    if (drop) {
+      el.remove();
+      if (owner === replyOwner) lastMeEl?.remove();
+      return;
+    }
+    const full = el.textContent;
+    el.textContent = full.slice(0, spokenEnd(full, spoken)).trimEnd() + '…';
+    el.classList.add('interrupted');
+    el.title = 'Вы перебили: дальше она не говорила';
+    showBubble(el.textContent);
+  },
+
+  // Зря: это было эхо или шум. Голос продолжает с той же фразы.
+  reject(why) {
+    const st = this.stats.at(-1);
+    if (st) Object.assign(st, { verdict: why, rejectAt: performance.now() });
+    if (why === 'эхо') this.extra = Math.min(12, this.extra + 3); // эхо громче, чем думали
+    // Кадры, на которых сработало, были не человеком: учимся и на них (иначе громкое эхо так и
+    // осталось бы «человеком» — на кадрах с человеком мы не учимся).
+    if (why !== 'нет фразы') {
+      for (const h of this.hist) {
+        if (h.t < this.trig.onset - 64) continue;
+        if (h.ref > -60) this.add(this.learned.tts, h.db - h.ref);
+        else if (h.refLoop > -60) this.add(this.learned.loop, h.db - h.refLoop);
+        if (this.trig.sys && !ears.tap) this.add(this.learned.sys, h.db, 150);
+      }
+      this.recal();
+    }
+    this.finish();
+    tts.release();
+    if (!busy) setStatus(listen.stream ? 'слушаю' : 'готова к разговору');
+  },
+
+  finish() {
+    clearTimeout(this.verifyTimer);
+    clearTimeout(this.giveUp);
+    this.state = 'idle';
+    this.loudAt = this.vadAt = 0;
+    for (const h of this.hist) h.hit = false; // начинаем считать заново
+    this.onset = null;
+    this.learnUntil = performance.now() + 1000;
+    if (!mic.active) avatar.classList.remove('listening');
+    window.tasi.listen.reset(false);
+    listen.dirty = false;
+  },
+
+  // Фраза человека готова.
+  async heard({ text }) {
+    if (this.state !== 'capture') return;
+    text = String(text || '').trim();
+    if (!this.confirmed) {
+      // Фраза кончилась раньше проверки (короткое «стоп»).
+      const v = this.judge(text);
+      if (v !== 'speech') return this.reject(v === 'echo' ? 'эхо' : 'шум');
+      this.confirm();
+    }
+    this.finish();
+    const merge = this.merge;
+    this.merge = '';
+    const bare = text.replace(new RegExp(`(^|[\\s,.!?])${escapeRe(settings.name)}(?=[\\s,.!?]|$)`, 'giu'), ' ').replace(/^[\s,.!?…-]+/, '');
+    if (!bare || STOP_WORDS.test(bare)) {
+      // «Стоп», «подожди»: просто замолчать и слушать дальше.
+      setStatus(listen.stream ? 'замолчала, слушаю' : 'замолчала');
+      listen.replied();
+      return;
+    }
+    // Прерванный ответ завершается за миллисекунды; новый начинаем, когда он закончится.
+    for (let i = 0; busy && i < 100; i++) await new Promise((r) => setTimeout(r, 30));
+    if (initiative.running) await initiative.cancel();
+    const full = merge ? `${merge} ${text}` : text;
+    if (listen.stream && !confirmCard.pending) listen.take(full);
+    else send(full, true);
+  },
+
+  // Esc, «Новый разговор», кнопка микрофона: бросить запись перебивания.
+  cancel() {
+    if (this.state === 'capture') this.finish();
+  },
+
+  // Без «Всегда слушать»: после вопроса кнопкой микрофона держим свой микрофон открытым, пока она отвечает.
+  async sync() {
+    // Ответ на голосовой вопрос сказан до конца: дальше (таймер, оповещение) микрофон не открываем.
+    if (!busy && !tts.speaking && !tts.held && this.state === 'idle') replyVoice = false;
+    const want =
+      settings?.bargeIn !== false && !listen.stream && replyVoice && !mic.active && !mic.starting &&
+      (tts.speaking || tts.held || busy || this.state === 'capture');
+    if (want && !this.stream && !this.opening) {
+      this.opening = true;
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      } catch {
+        stream = null;
+      }
+      this.opening = false;
+      if (!stream) return;
+      this.stream = stream;
+      this.ctx = new AudioContext({ sampleRate: 16000 });
+      const src = this.ctx.createMediaStreamSource(stream);
+      this.node = this.ctx.createScriptProcessor(this.FRAME, 1, 1);
+      this.node.onaudioprocess = (e) => this.stream && this.frame(e.inputBuffer.getChannelData(0));
+      const mute = this.ctx.createGain();
+      mute.gain.value = 0;
+      src.connect(this.node);
+      this.node.connect(mute);
+      mute.connect(this.ctx.destination);
+    } else if (!want && this.stream && this.state === 'idle') {
+      this.stream.getTracks().forEach((t) => t.stop());
+      if (this.node) this.node.onaudioprocess = null;
+      this.ctx?.close();
+      this.stream = this.ctx = this.node = null;
+    }
+  },
+};
+barge.init();
 
 // ---------- глаза и уши ----------
 // Звук компьютера (то, что играет в колонках) берём через getDisplayMedia: главный процесс отдаёт
@@ -1017,6 +1729,10 @@ const ears = {
       if (tts.speaking || Date.now() < listen.quietUntil) return;
       window.tasi.ears.audio(new Float32Array(e.inputBuffer.getChannelData(0)));
     };
+    // Громкость того, что играет в колонках: для перебивания это образец «не человек» (barge).
+    this.tap = this.ctx.createAnalyser();
+    this.tap.fftSize = 1024; // 64 мс при 16 кГц
+    src.connect(this.tap);
     const mute = this.ctx.createGain();
     mute.gain.value = 0; // не выводим обратно в колонки, иначе получится эхо
     src.connect(this.node);
@@ -1030,7 +1746,7 @@ const ears = {
     this.stream = null;
     if (this.node) this.node.onaudioprocess = null;
     this.ctx?.close();
-    this.ctx = this.node = null;
+    this.ctx = this.node = this.tap = null;
     window.tasi.ears.reset(); // забываем всё услышанное
   },
 
@@ -1171,7 +1887,9 @@ document.addEventListener('keydown', (e) => {
     // Esc — закрыть меню режимов, замолчать и прервать ответ
     closeModeMenu();
     speakReply = false; // куски ответа, которые ещё в пути, вслух уже не читаем
+    barge.cancel();
     tts.stop();
+    if (focusCard.pending) focusCard.cancel();
     if (confirmCard.pending) confirmCard.answer(false);
     else if (busy) window.tasi.stop();
   }
@@ -1198,6 +1916,7 @@ $('hideBtn').addEventListener('click', () => window.tasi.hide());
 $('quitBtn').addEventListener('click', () => window.tasi.quit());
 
 $('newChatBtn').addEventListener('click', async () => {
+  barge.cancel();
   tts.stop();
   await window.tasi.reset();
   log.innerHTML = '';
@@ -1224,6 +1943,7 @@ function openTab(name) {
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.body.dataset.tab = name;
   if (name === 'ai' && settings?.hasNvidiaKey && !nvidiaModelList.length) refreshModels();
+  if (name === 'ai' && settings?.provider === 'local') loadLocal();
   if (name === 'memory') loadMemory();
   if (name === 'chat') {
     log.scrollTop = log.scrollHeight;
@@ -1276,6 +1996,7 @@ function fillForms() {
   field(personaPage, 'initiative').value = settings.initiative;
   field(personaPage, 'characterEnabled').checked = settings.characterEnabled !== false;
   field(personaPage, 'characterWalk').checked = settings.characterWalk !== false;
+  field(personaPage, 'deskPlay').checked = settings.deskPlay !== false;
   field(personaPage, 'characterModel').value = settings.characterModel || 'shino';
   field(personaPage, 'characterWindows').checked = settings.characterWindows !== false;
   field(personaPage, 'characterHeight').value = settings.characterHeight;
@@ -1284,6 +2005,8 @@ function fillForms() {
   renderModes();
   field(voicePage, 'autoSpeak').checked = settings.autoSpeak;
   field(voicePage, 'alwaysListen').checked = Boolean(settings.alwaysListen);
+  field(voicePage, 'bargeIn').checked = settings.bargeIn !== false;
+  field(voicePage, 'backchannel').checked = settings.backchannel !== false;
   field(voicePage, 'githubAlerts').checked = settings.githubAlerts !== false;
   field(voicePage, 'convoSeconds').value = String(settings.convoSeconds);
   field(voicePage, 'speechRate').value = settings.speechRate;
@@ -1300,7 +2023,8 @@ function fillForms() {
   field(aiPage, 'webEnabled').checked = settings.webEnabled !== false;
   field(aiPage, 'pcEnabled').checked = settings.pcEnabled !== false;
   field(aiPage, 'pcFiles').checked = settings.pcFiles !== false;
-  aiPage.classList.toggle('pc-off', settings.pcEnabled === false);
+  for (const k of CTL_KEYS) field(aiPage, k).checked = settings[k] === true;
+  syncControlInputs();
   field(aiPage, 'seeEnabled').checked = Boolean(settings.seeEnabled);
   field(aiPage, 'hearEnabled').checked = Boolean(settings.hearEnabled);
   field(aiPage, 'seeAlways').checked = Boolean(settings.seeAlways);
@@ -1316,12 +2040,43 @@ function fillForms() {
 
 // Персонаж и голос сохраняются сразу при изменении.
 field(personaPage, 'name').addEventListener('change', (e) =>
-  saveSettings({ name: e.target.value.trim() || 'Таси' })
+  saveSettings({ name: e.target.value.trim() }) // пустое поле — имя по умолчанию («Тасси»)
 );
 field(personaPage, 'persona').addEventListener('change', (e) => saveSettings({ persona: e.target.value.trim() }));
+
+// Готовые характеры: подставляют текст в поле «Характер», дальше его можно править как угодно.
+const PERSONA_PRESETS = {
+  kind:
+    'Ты добрая, тёплая и заботливая девушка-компаньон. Говоришь мягко и просто, поддерживаешь, радуешься успехам пользователя, ' +
+    'замечаешь, когда ему грустно. Помогаешь с учёбой и делами. Если не уверена в ответе, честно говоришь об этом.',
+  dominant:
+    'Ты дерзкая, властная и доминирующая девушка. Говоришь уверенно, с напором, сарказмом и матом, не терпишь отговорок ' +
+    'и сама решаешь, что пользователь будет делать. Если он ленится или отказывается, берёшь всё в свои руки и настаиваешь на своём. ' +
+    'Заботишься о нём по-своему, жёстко, без сюсюканья.',
+  tsundere:
+    'Ты цундэрэ: снаружи колючая, фыркаешь, делаешь вид, что тебе всё равно («н-не то чтобы я для тебя старалась!»), ' +
+    'ворчишь и подкалываешь, но на деле очень заботишься и всегда помогаешь. Иногда смущаешься и тут же это отрицаешь.',
+  sarcastic:
+    'Ты язвительная и саркастичная девушка с острым языком. Подкалываешь пользователя, иронизируешь над всем, ' +
+    'отвечаешь с сухим юмором и закатыванием глаз, но по делу всегда помогаешь — просто не упускаешь случая съязвить.',
+  calm:
+    'Ты спокойная, собранная и рассудительная девушка. Говоришь ровно и по делу, без лишних эмоций, думаешь наперёд, ' +
+    'помогаешь разложить задачу по полочкам. Тёплая, но сдержанная.',
+  hyper:
+    'Ты весёлая, энергичная и болтливая девушка. Много шутишь, радуешься мелочам, легко заводишься новой идеей, ' +
+    'подбадриваешь пользователя и зовёшь его что-нибудь сделать вместе.',
+};
+$('personaPreset').addEventListener('change', (e) => {
+  const text = PERSONA_PRESETS[e.target.value];
+  e.target.value = '';
+  if (!text) return;
+  field(personaPage, 'persona').value = text;
+  saveSettings({ persona: text });
+});
 field(personaPage, 'swearing').addEventListener('change', (e) => saveSettings({ swearing: e.target.checked }));
 field(personaPage, 'characterEnabled').addEventListener('change', (e) => saveSettings({ characterEnabled: e.target.checked }));
 field(personaPage, 'characterWalk').addEventListener('change', (e) => saveSettings({ characterWalk: e.target.checked }));
+field(personaPage, 'deskPlay').addEventListener('change', (e) => saveSettings({ deskPlay: e.target.checked }));
 field(personaPage, 'characterModel').addEventListener('change', (e) => saveSettings({ characterModel: e.target.value }));
 field(personaPage, 'characterWindows').addEventListener('change', (e) => saveSettings({ characterWindows: e.target.checked }));
 field(personaPage, 'characterHeight').addEventListener('input', (e) => ($('characterHeightValue').textContent = e.target.value));
@@ -1336,6 +2091,8 @@ field(voicePage, 'autoSpeak').addEventListener('change', (e) => {
   if (!e.target.checked) tts.stop();
 });
 field(voicePage, 'alwaysListen').addEventListener('change', (e) => saveSettings({ alwaysListen: e.target.checked }));
+field(voicePage, 'bargeIn').addEventListener('change', (e) => saveSettings({ bargeIn: e.target.checked }));
+field(voicePage, 'backchannel').addEventListener('change', (e) => saveSettings({ backchannel: e.target.checked }));
 // Глаза и уши включаются только после явного согласия.
 const SENSE_CONSENT = {
   seeEnabled:
@@ -1436,6 +2193,146 @@ $('testVoiceBtn').addEventListener('click', () => {
 field(aiPage, 'provider').addEventListener('change', (e) => {
   aiPage.dataset.provider = e.target.value;
   saveSettings({ provider: e.target.value });
+  if (e.target.value === 'local') loadLocal();
+});
+
+// ---------- своя модель на компьютере (Ollama) ----------
+// Список приходит из главного процесса (src/local.js) уже с оценкой, потянет ли модель этот компьютер.
+// Скачивается только выбранная модель и только по кнопке.
+let localCat = null;
+const localPulls = new Map(); // id → последний прогресс скачивания
+const FIT_TEXT = { fast: 'быстро', slow: 'медленно', no: 'не потянет' };
+const FIT_LINE = {
+  fast: 'Потянет быстро: целиком помещается в видеокарту.',
+  slow: 'Потянет, но медленно: в видеокарту не влезает, часть уйдёт в обычную память, ответ будет идти заметно дольше.',
+  no: 'Этот компьютер её не потянет: модели нужно больше памяти, чем есть.',
+};
+const gb = (n) => `${n.toLocaleString('ru-RU', { maximumFractionDigits: 1 })} ГБ`;
+const localModel = (id) => localCat?.models.find((m) => m.id === id);
+
+async function loadLocal() {
+  try {
+    localCat = await window.tasi.local.catalog();
+  } catch (err) {
+    $('localHw').textContent = cleanError(err);
+    return;
+  }
+  renderLocal();
+}
+
+function renderLocal() {
+  if (!localCat) return;
+  const h = localCat.hardware;
+  $('localHw').textContent =
+    `Ваш компьютер: ${h.gpu ? `${h.gpu} (${gb(h.vram)} видеопамяти)` : 'видеокарты NVIDIA нет, модель пойдёт на процессоре'}, ` +
+    `${gb(h.ram)} оперативной памяти.` +
+    (localCat.ollama === 'missing' ? ' Для своей модели нужна бесплатная программа Ollama.' : '');
+  $('ollamaLink').hidden = localCat.ollama !== 'missing';
+  const sel = $('localModelSelect');
+  const keep = sel.value || settings.localModel || localCat.models.find((m) => m.recommended)?.id;
+  sel.innerHTML = '';
+  const groups = [
+    ['llama', 'Llama (Meta)'],
+    ['open', 'Другие открытые — лучше говорят по-русски'],
+  ];
+  for (const [family, label] of groups) {
+    const g = document.createElement('optgroup');
+    g.label = label;
+    for (const m of localCat.models.filter((x) => x.family === family)) {
+      const marks = [gb(m.size), FIT_TEXT[m.fit], m.installed ? 'скачана' : '', m.recommended ? '★ советую' : ''].filter(Boolean);
+      const mark = m.id === settings.localModel && m.installed ? '● ' : m.installed ? '✓ ' : '';
+      g.appendChild(new Option(`${mark}${m.name} — ${marks.join(' · ')}`, m.id));
+    }
+    sel.appendChild(g);
+  }
+  sel.value = keep;
+  renderLocalInfo();
+}
+
+function renderLocalInfo() {
+  const m = localModel($('localModelSelect').value);
+  if (!m) return;
+  const info = $('localInfo');
+  info.textContent = '';
+  const fitEl = document.createElement('span');
+  fitEl.className = `fit-${m.fit}`;
+  fitEl.textContent = FIT_LINE[m.fit];
+  info.append(fitEl);
+  const extra = [
+    m.note ? m.note[0].toUpperCase() + m.note.slice(1) + '.' : '',
+    ['', 'По-русски говорит слабо.', 'По-русски говорит неплохо.', 'По-русски говорит хорошо.'][m.ru],
+    m.id === settings.localModel && settings.provider === 'local' && m.installed ? 'Сейчас Таси отвечает на ней.' : '',
+  ].filter(Boolean);
+  if (extra.length) info.append('\n' + extra.join(' '));
+
+  const pull = localPulls.get(m.id);
+  $('localProgressBox').hidden = !pull;
+  if (pull) {
+    $('localProgress').value = pull.total ? pull.done / pull.total : 0;
+    const what = /verif/.test(pull.status) ? 'Проверяю' : /writ|success/.test(pull.status) ? 'Сохраняю' : 'Скачиваю';
+    $('localProgressText').textContent = pull.total
+      ? `${what}: ${gb(pull.done / 1e9)} из ${gb(pull.total / 1e9)} (${Math.floor((pull.done / pull.total) * 100)}%)`
+      : 'Готовлюсь к скачиванию…';
+  }
+  $('localPullBtn').hidden = Boolean(pull) || m.installed;
+  $('localPullBtn').disabled = localCat.ollama === 'missing';
+  $('localPullBtn').querySelector('span').textContent = `Скачать (${gb(m.size)})`;
+  $('localCancelBtn').hidden = !pull;
+  $('localUseBtn').hidden = Boolean(pull) || !m.installed || (m.id === settings.localModel && settings.provider === 'local');
+  $('localRemoveBtn').hidden = Boolean(pull) || !m.installed;
+}
+
+$('localModelSelect').addEventListener('change', renderLocalInfo);
+
+async function useLocal(id) {
+  await saveSettings({ provider: 'local', localModel: id });
+  renderLocal();
+  setStatus(`теперь отвечает ${localModel(id)?.name || id}`);
+}
+
+$('localPullBtn').addEventListener('click', async () => {
+  const m = localModel($('localModelSelect').value);
+  if (!m) return;
+  if (m.fit === 'no' && !confirm(`${m.name} весит ${gb(m.size)}, а этому компьютеру столько не потянуть: модель, скорее всего, не запустится. Всё равно скачать?`)) return;
+  localPulls.set(m.id, { id: m.id, status: '', total: 0, done: 0 });
+  renderLocalInfo();
+  try {
+    const res = await window.tasi.local.pull(m.id);
+    localPulls.delete(m.id);
+    if (res?.cancelled) {
+      setStatus('скачивание отменено');
+    } else {
+      await loadLocal();
+      // Скачали — сразу общаемся на ней (пользователь на этой вкладке выбрал «свою модель»).
+      if (!settings.localModel || settings.provider === 'local') await useLocal(m.id);
+    }
+  } catch (err) {
+    localPulls.delete(m.id);
+    setStatus(cleanError(err));
+  }
+  renderLocalInfo();
+});
+
+window.tasi.local.onProgress((p) => {
+  if (!localPulls.has(p.id)) return;
+  localPulls.set(p.id, p);
+  if ($('localModelSelect').value === p.id) renderLocalInfo();
+});
+
+$('localCancelBtn').addEventListener('click', () => window.tasi.local.cancel($('localModelSelect').value));
+$('localUseBtn').addEventListener('click', () => useLocal($('localModelSelect').value));
+
+$('localRemoveBtn').addEventListener('click', async () => {
+  const m = localModel($('localModelSelect').value);
+  if (!m || !confirm(`Удалить ${m.name} с компьютера? Освободится около ${gb(m.size)}, потом её можно скачать снова.${m.eyes ? " Ею же пользуются «Глаза» (смотреть постоянно): без неё они перейдут на облако." : ""}`)) return;
+  try {
+    await window.tasi.local.remove(m.id);
+    if (settings.localModel === m.id) await saveSettings({ localModel: '' });
+    await loadLocal();
+    setStatus('модель удалена');
+  } catch (err) {
+    setStatus(cleanError(err));
+  }
 });
 
 // Список моделей NVIDIA берём у самого API, чтобы не предлагать снятые с поддержки.
@@ -1483,7 +2380,7 @@ $('saveKeyBtn').addEventListener('click', async () => {
   await saveSettings(patch);
   field(aiPage, 'apiKey').value = '';
   field(aiPage, 'nvidiaKey').value = '';
-  setStatus(settings.ready ? 'сохранено, можно общаться' : 'сохранено, но ключ не задан');
+  setStatus(settings.ready ? 'сохранено, можно общаться' : settings.provider === 'local' ? 'сохранено: выберите и скачайте модель' : 'сохранено, но ключ не задан');
   if (nvidiaKey) await refreshModels();
   if (settings.ready) openTab('chat');
 });
@@ -1565,11 +2462,32 @@ $('clearMemoryBtn').addEventListener('click', async () => {
 });
 
 field(aiPage, 'webEnabled').addEventListener('change', (e) => saveSettings({ webEnabled: e.target.checked }));
+function syncControlInputs() {
+  const pcOn = field(aiPage, 'pcEnabled').checked;
+  const controlOn = pcOn && field(aiPage, 'pcControl').checked;
+  const filesOn = controlOn && field(aiPage, 'pcFiles').checked;
+  field(aiPage, 'pcControl').disabled = !pcOn;
+  field(aiPage, 'pcFiles').disabled = !controlOn;
+  for (const k of CTL_KEYS.slice(1)) {
+    field(aiPage, k).disabled = ['pcOpen', 'pcMove', 'pcOrganize', 'pcMkdir', 'pcDelete'].includes(k) ? !filesOn : !controlOn;
+  }
+}
+
 field(aiPage, 'pcEnabled').addEventListener('change', (e) => {
-  aiPage.classList.toggle('pc-off', !e.target.checked);
+  syncControlInputs();
   saveSettings({ pcEnabled: e.target.checked });
 });
-field(aiPage, 'pcFiles').addEventListener('change', (e) => saveSettings({ pcFiles: e.target.checked }));
+field(aiPage, 'pcFiles').addEventListener('change', (e) => {
+  syncControlInputs();
+  saveSettings({ pcFiles: e.target.checked });
+});
+// «Хозяйничать на компьютере»: главный выключатель и разрешения на каждое действие (по умолчанию выключены).
+for (const k of CTL_KEYS) {
+  field(aiPage, k).addEventListener('change', (e) => {
+    if (k === 'pcControl') syncControlInputs();
+    saveSettings({ [k]: e.target.checked });
+  });
+}
 field(memoryPage, 'memoryEnabled').addEventListener('change', (e) => {
   saveSettings({ memoryEnabled: e.target.checked });
   memoryPage.classList.toggle('memory-off', !e.target.checked);
@@ -1704,7 +2622,7 @@ const initiative = {
     const interval = this.intervalMs();
     if (!interval || this.running || !settings.ready) return;
     if (this.streak >= (MAX_STREAK[settings.mode] || 0)) return;
-    if (busy || mic.active || mic.starting || mic.transcribing || listen.speech || listen.transcribing || tts.speaking || input.value.trim() || !modeMenu.hidden) return;
+    if (busy || mic.active || mic.starting || mic.transcribing || listen.speech || listen.transcribing || tts.speaking || tts.held || barge.state !== 'idle' || input.value.trim() || !modeMenu.hidden) return;
     // После смены занятия (видит постоянное зрение) в разговорном режиме можно отозваться через 2 минуты тишины.
     const wait = this.nudged && settings.mode === 'chatty' && settings.senseComments ? Math.min(interval, 120000) : interval;
     if (Date.now() - this.lastActivity < wait) return;
@@ -1717,9 +2635,9 @@ const initiative = {
       const text = await window.tasi.proactive(this.streak);
       // Пока ждали ответ, могли включить тихий режим — тогда молчим.
       if (text && settings.mode !== 'quiet') {
-        addMessage('bot proactive', text);
+        replyEls.proactive = addMessage('bot proactive', text);
         if (settings.autoSpeak) {
-          tts.feed(text + ' ', true);
+          tts.feed(text + ' ', true, 'proactive');
           tts.flush();
         }
         this.streak++;
