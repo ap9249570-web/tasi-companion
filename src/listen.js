@@ -1,5 +1,6 @@
-// Режим «Всегда слушать»: интерфейс присылает звук с микрофона кусками (моно, 16 кГц),
-// Silero VAD находит в нём фразы (начало и конец речи), а мы отдаём их на распознавание.
+// Голосовой ввод: интерфейс присылает звук с микрофона кусками (моно, 16 кГц), Silero VAD находит
+// в нём фразы (начало и конец речи), а мы решаем, когда человек договорил, и отдаём фразу дальше.
+// Работает и для «Всегда слушать», и для кнопки микрофона (запись сама заканчивается, когда замолчали).
 const fs = require('fs');
 const path = require('path');
 const sherpa = require('sherpa-onnx-node');
@@ -17,6 +18,7 @@ let speaking = false; // VAD сейчас слышит речь
 const starts = []; // когда началась каждая ещё не выданная фраза (Date.now())
 let history = []; // последние куски звука: { at, samples }, at — номер первого отсчёта с начала
 let fed = 0; // сколько отсчётов отдано VAD после сброса
+let cutOff = CUT_OFF; // для кнопки микрофона 0: там речь с первой же секунды — не обрывок
 
 function remember(samples) {
   history.push({ at: fed, samples });
@@ -46,8 +48,9 @@ function getVad() {
       sileroVad: {
         model,
         threshold: 0.5,
-        minSilenceDuration: 0.7, // такая пауза считается концом фразы
-        minSpeechDuration: 0.3, // короче — щелчок или кашель, не речь
+        // Такая пауза — повод проверить, договорил ли человек. Короткая: дальше решаем по смыслу (см. HOLD).
+        minSilenceDuration: 0.3,
+        minSpeechDuration: 0.25, // короче — щелчок или кашель, не речь
         maxSpeechDuration: 20, // длинный поток (телевизор) режем на куски
         windowSize: 512,
       },
@@ -61,30 +64,51 @@ function getVad() {
   return vad;
 }
 
-// Человек часто делает паузу посреди фразы («Что ты умеешь? Что… ещё можешь»). VAD считает
-// паузу в 0,7 с концом фразы, поэтому законченную фразу мы ещё немного придерживаем: если за
-// это время речь продолжилась, склеиваем обе части в одну. Итого фраза считается законченной
-// после ~2 с тишины.
-const HOLD = Math.round(1.5 * RATE);
-const MAX_PHRASE = 25 * RATE; // Whisper берёт не больше 30 с звука за раз
-let held = null; // законченная, но ещё не отданная фраза: { start, end, startedAt }
+// Когда фраза закончена. Раньше ждали ~2,2 с тишины на любую фразу. Теперь, как только VAD услышал
+// паузу, фраза сразу уходит на пробное распознавание (оно быстрое, ~0,2 с). Если текст звучит законченно
+// («Какая завтра погода?»), хватает QUICK тишины. Если оборвался на полуслове («Слушай, а что…»),
+// ждём продолжения до HOLD и склеиваем обе части в одну фразу.
+const QUICK = Math.round(0.55 * RATE);
+const HOLD = Math.round(1.4 * RATE);
+const MAX_PHRASE = 25 * RATE; // длиннее распознавать одним куском незачем
+let held = null; // законченная, но ещё не отданная фраза: { start, end, startedAt, id, text, complete, asked }
+let seq = 0;
+
+// Слова, на которых фраза явно не кончается.
+const HANGING = new Set(
+  ('и а но или либо что чтобы как когда если потому поэтому зато хотя в во на с со к ко по за из у о об про для от до ' +
+    'при над под через без ну это вот типа короче ещё еще так же мне меня мой моя мои мою твой твоя мы я ты он она они ' +
+    'бы ли не ни очень самый самая какой какая какое какие который которая которые где куда чем the a an and or to of in on')
+    .split(' ')
+);
+
+// Звучит ли распознанный текст законченной фразой. name — имя компаньона: «Таси…» без продолжения — ещё не всё.
+function finished(text, name = '') {
+  const t = String(text || '').trim();
+  if (!t) return true; // шум без слов — ждать нечего
+  if (/[,:;—–-]$/.test(t)) return false;
+  const words = t.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\d]+/gu) || [];
+  if (!words.length) return true;
+  const last = words[words.length - 1];
+  if (HANGING.has(last)) return false;
+  if (name && last === String(name).toLowerCase().replace(/ё/g, 'е')) return false;
+  return true;
+}
+
+function audioOf(h) {
+  const from = Math.max(h.start - PRE_ROLL, history[0]?.at ?? 0);
+  return slice(from, h.end);
+}
 
 function release() {
   const h = held;
   held = null;
-  const from = Math.max(h.start - PRE_ROLL, history[0]?.at ?? 0);
-  return { samples: slice(from, h.end), startedAt: h.startedAt };
+  // text: распознанный текст ровно этого звука (если пробное распознавание успело), иначе null.
+  return { samples: audioOf(h), startedAt: h.startedAt, text: h.text };
 }
 
-// Принимает кусок звука. Возвращает законченные фразы и то, слышна ли речь прямо сейчас.
-function feed(samples) {
-  const v = getVad();
-  remember(samples);
-  v.acceptWaveform(samples);
-  const detected = v.isDetected();
-  if (detected && !speaking) starts.push(Date.now() - 300);
-  speaking = detected;
-  const phrases = [];
+// Разбирает фразы, которые VAD уже выделил.
+function drain(v, phrases) {
   while (!v.isEmpty()) {
     // false: копия звука — внешние буферы в Electron запрещены
     const seg = v.front(false);
@@ -93,21 +117,62 @@ function feed(samples) {
     const end = seg.start + seg.samples.length;
     // Фраза началась ещё до сброса (человек заговорил, пока компаньон отвечал): у нас только
     // её хвост, вроде «…нож на три» вместо «умножь на три». Такой обрывок не отправляем.
-    if (!held && seg.start < CUT_OFF) continue;
+    if (!held && seg.start < cutOff) continue;
     if (held && seg.start - held.end <= HOLD && end - held.start <= MAX_PHRASE) {
-      held.end = end; // продолжение после паузы
+      // продолжение после паузы: прежний пробный текст уже не про этот звук
+      Object.assign(held, { end, id: ++seq, text: null, complete: false });
       continue;
     }
     if (held) phrases.push(release());
-    held = { start: seg.start, end, startedAt };
+    held = { start: seg.start, end, startedAt, id: ++seq, text: null, complete: false, asked: 0 };
   }
-  // Пауза затянулась и речь не продолжилась — фраза закончена.
-  if (held && !speaking && fed - held.end > HOLD) phrases.push(release());
-  return { phrases, speaking, holding: Boolean(held) };
 }
 
-// Забыть недослушанное: после озвучки ответа, паузы или выключения.
-function reset() {
+// Принимает кусок звука. Возвращает законченные фразы, слышна ли речь прямо сейчас и, если надо,
+// звук для пробного распознавания (check: { id, samples }) — его результат передают в judge().
+function feed(samples) {
+  const v = getVad();
+  remember(samples);
+  v.acceptWaveform(samples);
+  const detected = v.isDetected();
+  if (detected && !speaking) starts.push(Date.now() - 300);
+  speaking = detected;
+  const phrases = [];
+  drain(v, phrases);
+  let check = null;
+  if (held && !speaking) {
+    const silent = fed - held.end;
+    if (silent > HOLD || (held.complete && silent > QUICK)) phrases.push(release());
+    else if (held.asked !== held.id) {
+      held.asked = held.id;
+      check = { id: held.id, samples: audioOf(held) };
+    }
+  }
+  return { phrases, speaking, holding: Boolean(held), check };
+}
+
+// Результат пробного распознавания фразы id. Если за это время речь не продолжилась, запоминаем текст:
+// его отдадим вместе с фразой (второй раз распознавать не придётся) и по нему решим, договорил ли человек.
+function judge(id, text, name) {
+  if (!held || held.id !== id) return;
+  held.text = text;
+  held.complete = finished(text, name);
+}
+
+// Человек сам закончил запись (кнопка микрофона): отдаём всё, что успел сказать, не дожидаясь паузы.
+function flush() {
+  const v = getVad();
+  v.flush();
+  speaking = false;
+  const phrases = [];
+  drain(v, phrases);
+  if (held) phrases.push(release());
+  return phrases;
+}
+
+// Забыть недослушанное: после озвучки ответа, паузы или выключения. mic — началась запись по кнопке.
+function reset(mic = false) {
+  cutOff = mic ? 0 : CUT_OFF;
   vad?.reset();
   speaking = false;
   history = [];
@@ -116,4 +181,4 @@ function reset() {
   starts.length = 0;
 }
 
-module.exports = { feed, reset };
+module.exports = { feed, judge, flush, reset, finished };

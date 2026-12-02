@@ -142,7 +142,107 @@ function getEngine(id) {
 // Синтезирует фразу. rate — скорость речи (1 = обычная).
 // Для голосов из интернета возвращает { mp3 }, для остальных — готовые отсчёты звука.
 // Если голос из интернета не ответил, говорит запасной: Fish → Светлана → Ирина. warning — почему.
+// Кэш недавних фраз: короткие ответы вроде «Ага, поняла.» повторяются, и второй раз их не синтезируем.
+const CACHE_MAX = 40;
+const CACHE_TEXT = 120; // длиннее фразы почти не повторяются
+const cache = new Map();
+const cacheKey = (text, voiceId, rate, opts) => `${voiceId}|${rate}|${voiceId === FISH.id ? opts.fishVoice || '' : ''}|${text}`;
+function cacheGet(key) {
+  const v = cache.get(key);
+  if (v) (cache.delete(key), cache.set(key, v)); // свежее — в конец
+  return v;
+}
+function cachePut(key, text, value) {
+  if (text.length > CACHE_TEXT) return;
+  cache.set(key, value);
+  while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+}
+
 async function synthesize(text, voiceId, rate = 1, opts = {}) {
+  const key = cacheKey(text, voiceId, rate, opts);
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const res = await synthesizeNow(text, voiceId, rate, opts);
+  if (!res.warning) cachePut(key, text, res);
+  return res;
+}
+
+// Fish Audio потоком: сырой звук (16 бит, моно) приходит кусками, и первый кусок можно играть
+// через ~0,6 с, а не ждать всю фразу (длинная фраза целиком готова только через ~3 с, замер 2 декабря 2026).
+// onChunk(samples: Float32Array, sampleRate) вызывается по мере прихода звука. Если Fish не ответил
+// до первого куска — возвращает целый результат запасного голоса, как synthesize.
+const FISH_RATE = 44100;
+async function stream(text, voiceId, rate, opts, onChunk, signal) {
+  const key = cacheKey(text, voiceId, rate, opts);
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  if (voiceId !== FISH.id || Date.now() < fishDownUntil) return synthesize(text, voiceId, rate, opts);
+  let sent = 0;
+  const parts = [];
+  try {
+    if (!opts.fishKey) throw new Error('не задан ключ Fish Audio');
+    const res = await fishFetch('https://api.fish.audio/v1/tts', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${opts.fishKey}`, model: FISH.model, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        ...(opts.fishVoice ? { reference_id: opts.fishVoice } : {}),
+        format: 'pcm',
+        sample_rate: FISH_RATE,
+        latency: 'balanced',
+        language: 'ru',
+        prosody: { speed: Math.min(2, Math.max(0.5, Number(rate) || 1)) },
+      }),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
+    });
+    if (!res.ok) {
+      let msg = `ошибка ${res.status}`;
+      try {
+        msg = (await res.json()).message || msg;
+      } catch {}
+      throw new Error(`Fish Audio: ${msg}`);
+    }
+    // Первый кусок отдаём, как только набралась четверть секунды, дальше — по полсекунды.
+    let pending = [];
+    let pendingBytes = 0;
+    let odd = null; // байт, оставшийся от прошлого куска (отсчёт — 2 байта)
+    const emit = () => {
+      const buf = Buffer.concat(pending);
+      pending = [];
+      pendingBytes = 0;
+      const n = buf.length >> 1;
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(i * 2) / 32768;
+      parts.push(out);
+      sent += n;
+      onChunk(out, FISH_RATE);
+    };
+    for await (const c of res.body) {
+      let chunk = Buffer.from(c);
+      if (odd) (chunk = Buffer.concat([odd, chunk]), (odd = null));
+      if (chunk.length & 1) (odd = chunk.subarray(chunk.length - 1), (chunk = chunk.subarray(0, chunk.length - 1)));
+      pending.push(chunk);
+      pendingBytes += chunk.length;
+      if (pendingBytes >= FISH_RATE * 2 * (sent ? 0.5 : 0.25)) emit();
+    }
+    if (pendingBytes) emit();
+    if (!sent) throw new Error('Fish Audio: пустой ответ');
+    const all = new Float32Array(sent);
+    let o = 0;
+    for (const p of parts) (all.set(p, o), (o += p.length));
+    cachePut(key, text, { samples: all, sampleRate: FISH_RATE });
+    return { streamed: true };
+  } catch (err) {
+    if (signal?.aborted) return { streamed: true };
+    if (sent) return { streamed: true, warning: 'Fish Audio оборвал фразу на середине.' };
+    // Ничего не пришло — дальше как обычно: Светлана, потом Ирина, с подсказкой почему.
+    if (Date.now() >= fishDownUntil) fishDownUntil = Date.now() + 60000;
+    const res = await synthesizeNow(text, ONLINE.id, rate, opts);
+    return { ...res, warning: `${err.message || err}. ${res.mp3 ? 'Пока говорю Светланой.' : 'Пока говорю Ириной.'}` };
+  }
+}
+
+async function synthesizeNow(text, voiceId, rate = 1, opts = {}) {
   let warning;
   if (voiceId === FISH.id) {
     try {
@@ -185,4 +285,4 @@ function warmUp(voiceId) {
   }
 }
 
-module.exports = { synthesize, availableVoices, warmUp, fishVoices };
+module.exports = { synthesize, stream, availableVoices, warmUp, fishVoices, FISH_ID: FISH.id };

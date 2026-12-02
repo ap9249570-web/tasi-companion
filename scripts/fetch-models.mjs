@@ -1,5 +1,5 @@
 // Скачивает модели для встраивания в сборку, чтобы пользователю ничего не нужно было качать:
-//  - распознавание речи: Whisper large-v3-turbo (int8) для sherpa-onnx;
+//  - распознавание речи: GigaAM v4 (русский и английский, с пунктуацией) для sherpa-onnx;
 //  - голоса: русские нейросетевые голоса Piper (Ирина и Дмитрий);
 //  - определение речи: Silero VAD (для режима «Всегда слушать»).
 // Запускается при сборке: npm run fetch-models.
@@ -13,7 +13,12 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.join(root, 'models');
 const BASE = 'https://github.com/k2-fsa/sherpa-onnx/releases/download';
 
-const ASR = { archive: 'asr-models/sherpa-onnx-whisper-turbo.tar.bz2', dir: 'sherpa-onnx-whisper-turbo', prefix: 'turbo' };
+// GigaAM v4 распознаёт короткую фразу за ~0,2 с, Whisper turbo на том же компьютере — за ~3 с (замер 2 декабря 2026),
+// и Whisper к тому же обрезал концы фраз. Лицензия MIT (models/asr/gigaam/LICENSE).
+const ASR = {
+  archive: 'asr-models/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28.tar.bz2',
+  dir: 'sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28',
+};
 const VOICES = { irina: 'ru_RU-irina-medium', dmitri: 'ru_RU-dmitri-medium' };
 
 // Большие файлы с GitHub иногда обрываются на середине — пробуем несколько раз.
@@ -45,7 +50,7 @@ function copy(src, dst) {
   fs.cpSync(src, dst, { recursive: true });
 }
 
-const asrDst = path.join(out, 'asr', 'whisper-turbo');
+const asrDst = path.join(out, 'asr', 'gigaam');
 const vadDst = path.join(out, 'vad', 'silero_vad.onnx');
 const ttsDst = path.join(out, 'tts');
 const exists = (p) => fs.existsSync(p);
@@ -55,9 +60,9 @@ try {
   if (!exists(path.join(asrDst, 'tokens.txt'))) {
     await fetchArchive(ASR.archive, tmp);
     const src = path.join(tmp, ASR.dir);
-    copy(path.join(src, `${ASR.prefix}-encoder.int8.onnx`), path.join(asrDst, 'encoder.int8.onnx'));
-    copy(path.join(src, `${ASR.prefix}-decoder.int8.onnx`), path.join(asrDst, 'decoder.int8.onnx'));
-    copy(path.join(src, `${ASR.prefix}-tokens.txt`), path.join(asrDst, 'tokens.txt'));
+    for (const file of ['encoder.int8.onnx', 'decoder.onnx', 'joiner.onnx', 'tokens.txt', 'LICENSE']) {
+      copy(path.join(src, file), path.join(asrDst, file));
+    }
     fs.rmSync(src, { recursive: true, force: true });
   }
   if (!exists(vadDst)) {

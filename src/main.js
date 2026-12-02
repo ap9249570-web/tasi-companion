@@ -453,32 +453,48 @@ ipcMain.handle('stt:transcribe', async (_e, audio) => {
   return fixName(await stt.transcribe(samples), settingsStore.load().name);
 });
 
-// ---- «Всегда слушать» ----
-// Звук приходит кусками; найденные фразы распознаём по одной, чтобы не грузить процессор.
+// Пока человек говорит, заранее открываем соединения с ИИ и облачным голосом: TLS-рукопожатие
+// (~0,3–1 с) тогда не попадает в задержку ответа. Не чаще раза в 3 с.
+let warmedAt = 0;
+function warmNetwork() {
+  if (Date.now() - warmedAt < 3000) return;
+  warmedAt = Date.now();
+  const s = settingsStore.load();
+  const urls = [s.provider === 'nvidia' ? 'https://integrate.api.nvidia.com/v1/models' : 'https://api.anthropic.com/v1/models'];
+  if (s.voice === 'neural:fish') urls.push('https://api.fish.audio/v1/tts');
+  for (const url of urls) fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(5000) }).catch(() => {});
+}
+
+// ---- Голосовой ввод: «Всегда слушать» и кнопка микрофона ----
+// Звук приходит кусками, src/listen.js решает, когда человек договорил. Пока длится пауза, фраза
+// уже распознаётся (пробно), поэтому к концу паузы текст обычно готов и второй раз не нужен.
 // Если фразы идут быстрее, чем распознаются (телевизор, разговор рядом), очередь не копим:
 // ждут не больше двух последних, иначе ответ на «Таси, …» пришёл бы через минуты.
 const MAX_WAITING = 2;
 let listenWaiting = [];
 let listenRunning = false;
 let listenError = '';
+let listenMic = false; // запись по кнопке микрофона: первая же фраза — это и есть сообщение
 
 async function drainListen() {
   if (listenRunning) return;
   listenRunning = true;
   try {
     while (listenWaiting.length && !quitting) {
-      const { sender, phrase } = listenWaiting.shift();
+      const { sender, phrase, mic } = listenWaiting.shift();
       if (sender.isDestroyed()) continue;
       sender.send('listen:transcribing', true);
       try {
         const name = settingsStore.load().name;
-        const text = fixName(await stt.transcribe(phrase.samples), name);
-        if (text && !sender.isDestroyed()) {
-          const named = addressed(text, name);
-          sender.send('listen:heard', { text: named || text, named: Boolean(named), startedAt: phrase.startedAt });
+        const raw = phrase.text != null ? phrase.text : await stt.transcribe(phrase.samples);
+        const text = fixName(raw, name);
+        if (!sender.isDestroyed() && (text || mic)) {
+          const named = text && addressed(text, name);
+          sender.send('listen:heard', { text: named || text, named: Boolean(named), startedAt: phrase.startedAt, mic });
         }
       } catch (err) {
         console.warn('listen:', err?.message || err);
+        if (mic && !sender.isDestroyed()) sender.send('listen:heard', { text: '', mic, error: err?.message || String(err) });
       } finally {
         if (!sender.isDestroyed()) sender.send('listen:transcribing', false);
       }
@@ -486,6 +502,14 @@ async function drainListen() {
   } finally {
     listenRunning = false;
   }
+}
+
+function queuePhrases(sender, phrases) {
+  if (!phrases.length) return;
+  for (const phrase of phrases) listenWaiting.push({ sender, phrase, mic: listenMic });
+  listenWaiting = listenWaiting.slice(-MAX_WAITING);
+  if (listenMic) listen.reset(true); // по кнопке — одна фраза, остальное не слушаем
+  drainListen();
 }
 
 ipcMain.on('listen:audio', (e, audio) => {
@@ -500,19 +524,46 @@ ipcMain.on('listen:audio', (e, audio) => {
     listenError = msg;
     return;
   }
+  if (res.speaking) warmNetwork(); // человек говорит — заранее открываем соединения с ИИ и голосом
   if (!sender.isDestroyed()) sender.send('listen:speech', res.speaking || res.holding); // пока ждём продолжения фразы — тоже «слышу»
-  if (!res.phrases.length) return;
-  for (const phrase of res.phrases) listenWaiting.push({ sender, phrase });
-  listenWaiting = listenWaiting.slice(-MAX_WAITING);
-  drainListen();
+  if (res.check) {
+    const { id, samples: audioToCheck } = res.check;
+    stt
+      .transcribe(audioToCheck)
+      .then((text) => listen.judge(id, text, settingsStore.load().name))
+      .catch(() => {});
+  }
+  queuePhrases(sender, res.phrases);
 });
 
 // Сброс: компаньон договорил, режим выключили или поставили на паузу. Всё, что ждало
-// распознавания, сказано до этого момента — отвечать на это уже поздно.
-ipcMain.on('listen:reset', () => {
+// распознавания, сказано до этого момента — отвечать на это уже поздно. mic — началась запись по кнопке.
+ipcMain.on('listen:reset', (_e, mic) => {
   listenError = ''; // после перезапуска снова сообщим об ошибке, если она повторится
   listenWaiting = [];
-  listen.reset();
+  listenMic = Boolean(mic);
+  listen.reset(listenMic);
+});
+
+// Кнопку микрофона нажали ещё раз: не ждём паузы, отдаём сказанное сразу.
+ipcMain.on('listen:flush', (e) => {
+  const sender = e.sender;
+  let phrases = [];
+  try {
+    phrases = listen.flush();
+  } catch (err) {
+    console.warn('listen:', err?.message || err);
+  }
+  if (!phrases.length) {
+    if (!sender.isDestroyed()) sender.send('listen:heard', { text: '', mic: true });
+    return;
+  }
+  // Обычно фраза одна. Если частей несколько, склеиваем их и распознаём вместе.
+  const one =
+    phrases.length === 1
+      ? phrases[0]
+      : { samples: Float32Array.from(phrases.flatMap((p) => Array.from(p.samples))), startedAt: phrases[0].startedAt, text: null };
+  queuePhrases(sender, [one]);
 });
 
 // ---- Постоянное зрение (src/eyes.js) ----
@@ -561,3 +612,30 @@ ipcMain.handle('tts:speak', async (_e, text, voiceId, rate) => {
   const { fishKey, fishVoice } = settingsStore.load();
   return tts.synthesize(String(text).slice(0, 2000), String(voiceId), rate, { fishKey, fishVoice });
 });
+
+// Озвучка потоком (Fish Audio): куски звука уходят в окно по мере прихода, 'tts:chunk' с номером запроса.
+// Последнее сообщение — { done: true } и, если поток не получился, целый результат запасного голоса.
+const ttsStreams = new Map(); // номер запроса → AbortController
+ipcMain.on('tts:stream', async (e, reqId, text, voiceId, rate) => {
+  const sender = e.sender;
+  const send = (msg) => !sender.isDestroyed() && sender.send('tts:chunk', reqId, msg);
+  const controller = new AbortController();
+  ttsStreams.set(reqId, controller);
+  try {
+    const { fishKey, fishVoice } = settingsStore.load();
+    const res = await tts.stream(
+      String(text).slice(0, 2000),
+      String(voiceId),
+      rate,
+      { fishKey, fishVoice },
+      (samples, sampleRate) => send({ samples, sampleRate }),
+      controller.signal
+    );
+    send({ ...res, done: true });
+  } catch (err) {
+    send({ error: err?.message || String(err), done: true });
+  } finally {
+    ttsStreams.delete(reqId);
+  }
+});
+ipcMain.on('tts:cancel', (_e, reqId) => ttsStreams.get(reqId)?.abort());

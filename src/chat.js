@@ -12,15 +12,23 @@ const NVIDIA_DEFAULT_MODEL = 'deepseek-ai/deepseek-v4-flash';
 // Режимы общения: насколько подробно отвечать и можно ли заговаривать первым.
 const MODE_HINT = {
   work:
-    'Сейчас включён рабочий режим: пользователь занят делом. Отвечай кратко и по существу, ' +
+    'Сейчас включён рабочий режим: пользователь занят делом. Отвечай кратко и по существу, обычно одним-двумя предложениями, ' +
     'без светской болтовни и лишних встречных вопросов. Если нужен пример или шаги, дай их сжато.',
   quiet:
     'Сейчас включён тихий режим: пользователь не хочет, чтобы его отвлекали. Отвечай как можно короче, ' +
     'обычно одним предложением, не задавай встречных вопросов и не развивай тему.',
   chatty:
-    'Сейчас включён разговорный режим: общайся живо и тепло, можно отвечать развёрнуто, ' +
-    'делиться мыслями, шутить к месту и задавать встречные вопросы.',
+    'Сейчас включён разговорный режим: общайся живо и тепло, делись мыслями, шути к месту и задавай встречные вопросы, ' +
+    'но говори коротко, как в живом разговоре, а не лекцией.',
 };
+
+// Ответы слушают голосом, а длинный ответ долго звучит и долго готовится. Поэтому по умолчанию коротко.
+const LENGTH_HINT =
+  'Длина ответа: по умолчанию коротко, как реплика в живом разговоре, — одно-три предложения, примерно до 300 знаков. ' +
+  'Первое предложение делай коротким (несколько слов) и сразу по делу: его озвучивают первым, пока ты договариваешь остальное. ' +
+  'Не здоровайся заново в каждом ответе и не повторяй вопрос пользователя. ' +
+  'Развёрнуто отвечай, только когда пользователь сам просит подробнее, объяснить, расписать, составить план или список, ' +
+  'написать текст или код, или когда без этого задачу не решить. Если тема большая, скажи главное и предложи рассказать подробнее.';
 
 // Служебная заметка, по которой компаньон заговаривает первым. Пишется в историю как реплика
 // пользователя (иначе нарушится чередование ролей), поэтому в системном промпте объясняем, что это.
@@ -64,6 +72,7 @@ function systemPrompt(settings) {
         'Не извиняйся за это и не читай пользователю мораль за его мат. Не переигрывай: материшься, как живой человек, а не в каждой фразе.'
       : '',
     MODE_HINT[settings.mode] || MODE_HINT.chatty,
+    settings.mode === 'quiet' ? '' : LENGTH_HINT,
     `Сообщения, которые начинаются со слов «${PROACTIVE_MARK}», пишет не пользователь, а само приложение: ` +
       'так оно просит тебя заговорить первым. Не упоминай эти заметки в ответах.',
     'Отвечай на том языке, на котором к тебе обращаются (обычно по-русски).',
@@ -260,7 +269,8 @@ class ActionFilter {
         }
         return;
       }
-      const name = this.buf.slice(2, close).replace(/[`*_"«»]/g, '').trim().toLowerCase().replace(/ё/g, 'е');
+      // «(((покачать головой))» — лишние скобки тоже часть метки.
+      const name = this.buf.slice(2, close).replace(/[`*_"«»(]/g, '').trim().toLowerCase().replace(/ё/g, 'е');
       const act = ACTIONS[name] || ACTION_ALIASES[name];
       if (act || TAG_LIKE.test(name)) {
         if (act) this.onAction(act);
@@ -366,7 +376,10 @@ class CommandCutter {
   // Начало после «[[» ещё может оказаться командой: «[[НАЙТИ Ф» — да, «[[1, 2» — нет.
   couldBe() {
     const head = this.buf.slice(2).replace(/^\s+/, '').split(/[:\]]/)[0].toUpperCase().replace(/\s+/g, ' ');
-    if (this.buf.slice(2).includes(':')) return this.kinds.includes(head.trim());
+    if (this.buf.slice(2).includes(':')) return Boolean(nearestKind(head.trim(), this.kinds));
+    // Заглавные русские буквы — похоже на команду, даже с опечаткой («[[ПРИЛОЖИЕ»): ждём «]]».
+    const raw = this.buf.slice(2).replace(/^\s+/, '').split(/[:\]]/)[0];
+    if (/^[А-ЯЁ][А-ЯЁ ]{2,}$/.test(raw.trimEnd())) return true;
     return this.kinds.some((k) => k.startsWith(head.trimEnd()) || head.startsWith(k));
   }
 
@@ -377,8 +390,14 @@ class CommandCutter {
   }
 
   take(raw) {
-    const m = this.re.exec(raw);
-    if (!m) return false;
+    let m = this.re.exec(raw);
+    if (!m) {
+      // Без рассуждения модель иногда пишет команду с опечаткой: «[[ПРИЛОЖИЕ: Telegram]]».
+      const loose = /^\[\[\s*([А-ЯЁ][А-ЯЁ ]{2,}?)\s*(?::\s*([\s\S]*?))?\s*\]{0,2}$/.exec(raw);
+      const near = loose && nearestKind(loose[1].replace(/\s+/g, ' '), this.kinds);
+      if (!near) return false;
+      m = [raw, near, loose[2]];
+    }
     const kind = m[1].toUpperCase().replace(/\s+/g, ' ');
     const arg = (m[2] || '').trim();
     if (!NO_ARG.includes(kind) && !arg) return false;
@@ -388,6 +407,33 @@ class CommandCutter {
     this.onCommand();
     return true;
   }
+}
+
+// Ближайший вид команды к написанному (не больше двух опечаток), или null.
+function nearestKind(word, kinds) {
+  const w = String(word).toUpperCase().replace(/Ё/g, 'Е');
+  if (w.length < 4) return kinds.includes(w) ? w : null;
+  let best = null;
+  let bestD = 3;
+  for (const k of kinds) {
+    const d = editDistance(w, k.replace(/Ё/g, 'Е'));
+    if (d < bestD) (best = k), (bestD = d);
+  }
+  return best;
+}
+
+function editDistance(a, b) {
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0];
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = prev[j];
+      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = tmp;
+    }
+  }
+  return prev[b.length];
 }
 
 function listResults(results) {
@@ -614,7 +660,7 @@ async function sendClaude(session, settings, messages, onDelta) {
   const client = new Anthropic({ apiKey });
   const stream = client.beta.messages.stream({
     model: CLAUDE_MODEL,
-    max_tokens: 16000,
+    max_tokens: wantsLong(messages) ? 16000 : 1024,
     system: systemPrompt(settings),
     output_config: { effort: 'low' },
     betas: ['server-side-fallback-2026-07-01'],
@@ -719,6 +765,8 @@ function styleReminder(settings) {
       ? 'Пользователь сам включил тебе мат: материшься свободно и естественно, как живой человек (блин, бля, нахрен, охуеть и т. п. к месту), без цензуры звёздочками и без извинений.'
       : '',
     'Движения — только метками из списка в двойных скобках, без кавычек; ничего другого в скобках не пиши.',
+    'Если нужно посмотреть в интернете или сделать что-то на компьютере, сразу пиши команду в двойных квадратных скобках, ' +
+      'точно как в списке команд, а не обещай «сейчас гляну». Цены, новости, курсы, результаты матчей и всё свежее — ищи.',
     settings.pcEnabled
       ? 'Паузу и воспроизведение уже открытого видео (YouTube в браузере) или музыки ты ставишь сама командой [[МЕДИА: пауза]] или [[МЕДИА: продолжить видео]]; не говори, что не можешь нажать play.'
       : '',
@@ -730,9 +778,30 @@ function styleReminder(settings) {
 function withStyleReminder(settings, messages) {
   const i = messages.length - 1;
   if (i < 0 || messages[i].role !== 'user' || typeof messages[i].content !== 'string') return messages;
-  const note = `\n\n${PROACTIVE_MARK}, не отвечай на неё и не упоминай: ${styleReminder(settings)})`;
+  const brief = wantsLong(messages) ? '' : ' Ответь коротко, одним-тремя предложениями, первое — совсем короткое.';
+  const note = `\n\n${PROACTIVE_MARK}, не отвечай на неё и не упоминай: ${styleReminder(settings)}${brief})`;
   return [...messages.slice(0, i), { ...messages[i], content: messages[i].content + note }];
 }
+
+// Модели Nemotron по умолчанию сначала молча «рассуждают»: первое слово ответа приходит через 5–40 с
+// (замер 2 декабря 2026), а без рассуждения — через полсекунды. Для живого разговора рассуждение выключаем.
+// TASI_THINK=1 возвращает рассуждение (для сравнения качества при проверке).
+const thinks = (model) => /nemotron/i.test(model) && !process.env.TASI_THINK;
+const noThink = (model) => (thinks(model) ? { chat_template_kwargs: { enable_thinking: false } } : {});
+const noThinkPrefix = (model) => (thinks(model) ? '/no_think\n' : '');
+
+// Лимит длины ответа. Обычно ответ короткий (так велит и подсказка), а лимит — страховка от простыни текста.
+// Если пользователь сам просит подробно, план, список, текст или код — даём развернуться.
+const WANTS_LONG = /подробн|развёрнут|развернут|разверни|детальн|побольше|поподробнее|расскажи (?:больше|всё|все)|объясни|распиши|напиши (?:текст|сочинение|эссе|код|программ|скрипт|письмо|пост|стих|рассказ|историю|список|план|инструкц)|составь|список|план\b|пошагов|по шагам|инструкц|длинн/i;
+function lastUserText(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'user' && typeof m.content === 'string' && !m.content.startsWith('(')) return m.content;
+  }
+  return '';
+}
+const wantsLong = (messages) => WANTS_LONG.test(lastUserText(messages));
+const replyTokens = (settings, messages) => (wantsLong(messages) ? 2048 : 600);
 
 const NVIDIA_FIRST_BYTE_MS = 25000;
 const NVIDIA_STALL_MS = 60000;
@@ -790,9 +859,10 @@ async function sendNvidia(session, settings, messages, onDelta) {
         },
         body: JSON.stringify({
           model,
-          messages: [{ role: 'system', content: systemPrompt(settings) }, ...withStyleReminder(settings, messages)],
+          messages: [{ role: 'system', content: noThinkPrefix(model) + systemPrompt(settings) }, ...withStyleReminder(settings, messages)],
+          ...noThink(model),
           temperature: 0.7,
-          max_tokens: 2048,
+          max_tokens: replyTokens(settings, messages),
           stream: true,
         }),
       });

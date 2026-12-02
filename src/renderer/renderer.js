@@ -64,6 +64,9 @@ const tts = {
   speaking: false,
   generation: 0,
   source: null,
+  sources: new Set(), // куски потоковой озвучки, которые звучат или ждут своей очереди
+  streams: new Map(), // номер запроса → поток, который ещё приходит
+  reqSeq: 0,
 
   neuralId() {
     const v = settings?.voice || '';
@@ -93,6 +96,16 @@ const tts = {
       last = re.lastIndex;
     }
     this.pending = this.pending.slice(last);
+    // Самое начало ответа, а первое предложение длинное: не ждём его конца, озвучиваем часть до запятой.
+    // Так первый звук раньше, а интонация на запятой почти не страдает.
+    if (!this.speaking && !this.queue.length && this.pending.length > 70) {
+      const cut = this.pending.slice(25).search(/[,;:—–]\s/);
+      if (cut !== -1) {
+        const at = 25 + cut + 2;
+        this.enqueue(this.pending.slice(0, at));
+        this.pending = this.pending.slice(at);
+      }
+    }
   },
 
   flush() {
@@ -112,10 +125,42 @@ const tts = {
       .trim();
     if (!/[\p{L}\p{N}]/u.test(t)) return;
     const id = this.neuralId();
-    // Синтез следующей фразы начинается сразу, пока звучит текущая.
-    const audio = id ? this.synth(t, id) : null;
+    // Синтез следующей фразы начинается сразу, пока звучит текущая. Fish Audio — потоком.
+    const audio = !id ? null : id === 'fish' ? this.stream(t, id) : this.synth(t, id);
     this.queue.push({ text: t, audio });
     if (!this.speaking) this.next();
+  },
+
+  // Озвучка потоком: куски звука копятся в st.bufs, пока до фразы не дошла очередь.
+  stream(text, id) {
+    const st = { stream: true, reqId: ++this.reqSeq, bufs: [], got: false, done: false, failed: false, listener: null };
+    this.streams.set(st.reqId, st);
+    window.tasi.speakStream(st.reqId, text, id, Number(settings?.speechRate) || 1);
+    return st;
+  },
+
+  async onChunk(reqId, msg) {
+    const st = this.streams.get(reqId);
+    if (!st) return;
+    if (msg.done) this.streams.delete(reqId);
+    try {
+      // Кусок потока, или целый звук: из кэша, запасной голос Ирина (samples) или Светлана (mp3).
+      if (msg.samples?.length) {
+        const buf = audioCtx.createBuffer(1, msg.samples.length, msg.sampleRate);
+        buf.copyToChannel(msg.samples instanceof Float32Array ? msg.samples : new Float32Array(msg.samples), 0);
+        st.bufs.push(buf);
+      }
+      if (msg.mp3) st.bufs.push(await audioCtx.decodeAudioData(new Uint8Array(msg.mp3).slice().buffer));
+    } catch {
+      // не разобрали — если звука так и не будет, скажем системным голосом
+    }
+    if (st.bufs.length) st.got = true;
+    if (msg.done) {
+      if (msg.warning) setStatus(msg.warning);
+      st.failed = !st.got;
+      st.done = true;
+    }
+    st.listener?.();
   },
 
   async synth(text, id) {
@@ -142,10 +187,54 @@ const tts = {
     const gen = this.generation;
     this.speaking = true;
     avatar.classList.add('speaking');
+    if (item.audio?.stream) return this.playStream(item.audio, item.text);
     const buf = item.audio ? await item.audio : null;
     if (gen !== this.generation) return; // озвучку остановили, пока шёл синтез
     if (buf) this.playBuffer(buf, item.text);
     else this.speakSystem(item.text);
+  },
+
+  // Играет куски потока встык по мере прихода. Губы для каждого куска включаем, когда он зазвучит.
+  playStream(st, text) {
+    const gen = this.generation;
+    const delay = (audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0);
+    let at = 0; // когда кончится последний поставленный кусок (время audioCtx)
+    let playing = 0;
+    let first = true;
+    let finished = false;
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const finish = () => {
+      if (finished || gen !== this.generation) return;
+      finished = true;
+      st.listener = null;
+      if (st.failed) this.speakSystem(text);
+      else this.next();
+    };
+    const pump = () => {
+      if (gen !== this.generation) return;
+      while (st.bufs.length) {
+        const buf = st.bufs.shift();
+        const start = Math.max(audioCtx.currentTime + 0.03, at);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        src.start(start);
+        at = start + buf.duration;
+        playing++;
+        this.sources.add(src);
+        const track = { ...window.lipsync.lipTrack(buf), delay, emotion: first ? emotionOf(text) : '' };
+        first = false;
+        setTimeout(() => gen === this.generation && window.tasi.character.say(track), Math.max(0, (start - audioCtx.currentTime) * 1000));
+        src.onended = () => {
+          this.sources.delete(src);
+          playing--;
+          if (st.done && !playing && !st.bufs.length) finish();
+        };
+      }
+      if (st.done && !playing) finish();
+    };
+    st.listener = pump;
+    pump();
   },
 
   playBuffer(buf, text) {
@@ -191,6 +280,16 @@ const tts = {
 
   stop() {
     this.generation++;
+    for (const reqId of this.streams.keys()) window.tasi.speakCancel(reqId);
+    this.streams.clear();
+    for (const src of this.sources) {
+      try {
+        src.stop();
+      } catch {
+        // уже остановлен
+      }
+    }
+    this.sources.clear();
     this.queue = [];
     this.pending = '';
     speechSynthesis.cancel();
@@ -208,6 +307,8 @@ const tts = {
     avatar.classList.remove('speaking');
   },
 };
+
+window.tasi.onSpeakChunk((reqId, msg) => tts.onChunk(reqId, msg));
 
 // Эмоция персонажа на время фразы — по простым словам-подсказкам в ней.
 // Слово ищем только с начала («ого», но не «много»; «ура», но не «культура»).
@@ -543,14 +644,21 @@ input.addEventListener('input', () => {
 
 // ---------- голосовой ввод ----------
 
-const mic = {
-  recorder: null,
-  chunks: [],
-  stream: null,
+// Кнопка микрофона: звук идёт в главный процесс тем же путём, что и «Всегда слушать», и запись
+// заканчивается сама, как только человек замолчал (~0,6 с тишины после законченной фразы). Можно и
+// нажать ещё раз — тогда сказанное уходит сразу. Раньше запись шла до второго нажатия, а потом весь
+// звук ещё раз перекодировался и распознавался Whisper'ом (~3 с).
+const MIC_NO_SPEECH_MS = 10000; // так и не заговорили — выключаемся
+const MIC_MAX_MS = 60000;
 
-  get active() {
-    return Boolean(this.recorder);
-  },
+const mic = {
+  ctx: null,
+  stream: null,
+  node: null,
+  active: false,
+  starting: false,
+  transcribing: false,
+  heardSpeech: false,
 
   async start() {
     if (this.active || this.starting) return;
@@ -561,7 +669,9 @@ const mic = {
       noteActivity();
       tts.stop();
       try {
-        this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
       } catch {
         addMessage('err', 'Нет доступа к микрофону. Проверьте разрешения в системе.');
         return;
@@ -569,75 +679,82 @@ const mic = {
     } finally {
       this.starting = false;
     }
-    this.chunks = [];
-    this.recorder = new MediaRecorder(this.stream);
-    this.recorder.ondataavailable = (e) => e.data.size && this.chunks.push(e.data);
-    this.recorder.onstop = () => this.finish();
-    this.recorder.start();
+    this.active = true;
+    this.heardSpeech = false;
+    window.tasi.listen.reset(true);
+    this.ctx = new AudioContext({ sampleRate: 16000 });
+    const src = this.ctx.createMediaStreamSource(this.stream);
+    this.node = this.ctx.createScriptProcessor(2048, 1, 1); // ~0,13 с звука за раз
+    this.node.onaudioprocess = (e) => this.active && !this.transcribing && window.tasi.listen.audio(new Float32Array(e.inputBuffer.getChannelData(0)));
+    const mute = this.ctx.createGain();
+    mute.gain.value = 0;
+    src.connect(this.node);
+    this.node.connect(mute);
+    mute.connect(this.ctx.destination);
+    this.silenceTimer = setTimeout(() => !this.heardSpeech && this.done('не расслышала, попробуйте ещё раз'), MIC_NO_SPEECH_MS);
+    this.maxTimer = setTimeout(() => this.stop(), MIC_MAX_MS);
     micBtn.classList.add('recording');
     setIcon(micBtn, 'stop');
     avatar.classList.add('listening');
-    setStatus('слушаю… (нажмите ещё раз, чтобы закончить)');
+    setStatus('слушаю… договорите — отвечу сама (или нажмите ещё раз)');
   },
 
+  // Нажали ещё раз: не ждём паузы.
   stop() {
-    if (!this.active) return;
-    this.recorder.stop();
+    if (!this.active || this.transcribing) return;
+    this.wait();
+    window.tasi.listen.flush();
   },
 
-  async finish() {
-    this.stream.getTracks().forEach((t) => t.stop());
-    this.recorder = null;
+  // Фраза закончилась — дальше только ждём текст.
+  wait() {
+    this.transcribing = true;
+    this.release();
+    micBtn.disabled = true;
+    setStatus('распознаю речь…');
+  },
+
+  release() {
+    clearTimeout(this.silenceTimer);
+    clearTimeout(this.maxTimer);
+    this.stream?.getTracks().forEach((t) => t.stop());
+    if (this.node) this.node.onaudioprocess = null;
+    this.ctx?.close();
+    this.ctx = this.node = this.stream = null;
     micBtn.classList.remove('recording');
     setIcon(micBtn, 'mic');
     avatar.classList.remove('listening');
-    const blob = new Blob(this.chunks, { type: 'audio/webm' });
-    if (blob.size < 2000) {
-      setStatus('готова к разговору');
+  },
+
+  done(status) {
+    this.release();
+    this.active = false;
+    this.transcribing = false;
+    micBtn.disabled = false;
+    if (status) setStatus(status);
+  },
+
+  speech(v) {
+    if (!this.active) return;
+    if (v) this.heardSpeech = true;
+  },
+
+  async heard({ text, error }) {
+    if (!this.active) return;
+    this.done();
+    if (error) {
+      addMessage('err', 'Не удалось распознать речь: ' + cleanError(error));
+      setStatus('ошибка');
       return;
     }
-    micBtn.disabled = true;
-    this.transcribing = true;
-    setStatus('распознаю речь…');
-    try {
-      const samples = await toMono16k(blob);
-      const text = await window.tasi.transcribe(samples);
-      this.transcribing = false;
-      if (text) {
-        await send(text, true);
-      } else {
-        setStatus('не расслышал, попробуйте ещё раз');
-      }
-    } catch (err) {
-      addMessage('err', 'Не удалось распознать речь: ' + cleanError(err));
-      setStatus('ошибка');
-    } finally {
-      this.transcribing = false;
-      micBtn.disabled = false;
-    }
+    if (text) await send(text, true);
+    else setStatus('не расслышала, попробуйте ещё раз');
   },
 
   toggle() {
     this.active ? this.stop() : this.start();
   },
 };
-
-// Whisper ждёт моно-звук с частотой 16 кГц.
-async function toMono16k(blob) {
-  const buf = await blob.arrayBuffer();
-  const ctx = new AudioContext({ sampleRate: 16000 });
-  try {
-    const audio = await ctx.decodeAudioData(buf);
-    if (audio.numberOfChannels === 1) return audio.getChannelData(0);
-    const a = audio.getChannelData(0);
-    const b = audio.getChannelData(1);
-    const out = new Float32Array(a.length);
-    for (let i = 0; i < a.length; i++) out[i] = (a[i] + b[i]) / 2;
-    return out;
-  } finally {
-    ctx.close();
-  }
-}
 
 // ---------- «Всегда слушать» ----------
 // Микрофон открыт постоянно, звук уходит в главный процесс, там VAD выделяет фразы и Whisper
@@ -698,7 +815,7 @@ const listen = {
     this.stream.getAudioTracks().forEach((t) => (t.onended = () => this.restart()));
     this.ctx = new AudioContext({ sampleRate: 16000 });
     const src = this.ctx.createMediaStreamSource(this.stream);
-    this.node = this.ctx.createScriptProcessor(4096, 1, 1); // ~0,25 с звука за раз
+    this.node = this.ctx.createScriptProcessor(2048, 1, 1); // ~0,13 с звука за раз: конец фразы замечаем быстрее
     this.node.onaudioprocess = (e) => this.onAudio(e.inputBuffer.getChannelData(0));
     const mute = this.ctx.createGain();
     mute.gain.value = 0; // без выхода на динамики обработчик не вызывается, но слышать себя не нужно
@@ -838,16 +955,18 @@ const listen = {
 };
 
 window.tasi.listen.onSpeech((v) => {
+  mic.speech(v);
   if (v === listen.speech || !listen.stream) return;
   listen.speech = v;
   if (v) noteActivity();
   listen.render();
 });
 window.tasi.listen.onTranscribing((v) => {
+  if (v && mic.active && !mic.transcribing) mic.wait(); // человек замолчал, фраза ушла на распознавание
   listen.transcribing = v;
   listen.render();
 });
-window.tasi.listen.onHeard((h) => listen.heard(h));
+window.tasi.listen.onHeard((h) => (h.mic ? mic.heard(h) : listen.heard(h)));
 setInterval(() => listen.tick(), 1000);
 
 // ---------- глаза и уши ----------
