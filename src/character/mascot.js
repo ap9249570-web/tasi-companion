@@ -2,8 +2,8 @@
 // Где стоять и куда идти, решает само окно (src/character), здесь только окно, мышь и меню.
 const { BrowserWindow, screen, ipcMain, Menu, powerMonitor } = require('electron');
 const path = require('path');
-const winwatch = require('./winwatch');
-const clicks = require('./clicks');
+const winwatch = require('../senses/winwatch');
+const clicks = require('../senses/clicks');
 
 const PRESETS = [
   [300, 'Маленькая'],
@@ -13,6 +13,8 @@ const PRESETS = [
 const LOOKS = [
   ['shino', 'Шино'],
   ['vita', 'Вита'],
+  ['neko', 'Нэко (кошкодевочка)'],
+  ['neko2', 'Мия (кошкодевочка)'],
   ['classic', 'Прежняя Таси'],
 ];
 const RATIO = 0.6; // ширина окна от высоты: хватает места для взмаха рукой
@@ -180,7 +182,7 @@ function create(near) {
     show: false,
     backgroundColor: '#00000000',
     webPreferences: {
-      preload: path.join(__dirname, 'character', 'preload.js'),
+      preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -188,7 +190,7 @@ function create(near) {
   });
   win.setAlwaysOnTop(true, 'floating');
   win.setIgnoreMouseEvents(true, { forward: true });
-  win.loadFile(path.join(__dirname, 'character', 'index.html'));
+  win.loadFile(path.join(__dirname, 'index.html'));
   win.once('ready-to-show', () => hooks.shouldShow?.() && win?.showInactive());
   win.on('closed', () => {
     win = null;
@@ -309,7 +311,7 @@ function init(h) {
   ipcMain.on('char:body', (_e, m) => {
     if (m?.state && typeof m.state === 'object') body = m.state;
     if (m?.event && EVENT_TEXT[m.event.kind]) bodyEvent(m.event.kind, { sec: Number(m.event.sec) || 0, bigger: Boolean(m.event.bigger) });
-    // Клик по ней во время предупреждения «сейчас закрою вкладку» — отмена (src/focus.js).
+    // Клик по ней во время предупреждения «сейчас закрою вкладку» — отмена (src/pc/focus.js).
     if (m?.event?.kind === 'clicked') hooks.onClicked?.();
   });
   ipcMain.on('char:menu', menu);

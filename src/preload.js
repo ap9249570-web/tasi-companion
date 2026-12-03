@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('tasi', {
   stop: () => ipcRenderer.invoke('chat:stop'),
   interrupt: (spoken, drop) => ipcRenderer.invoke('chat:interrupt', spoken, drop),
   proactive: (streak) => ipcRenderer.invoke('chat:proactive', streak),
+  lifeSummary: () => ipcRenderer.invoke('life:summary'),
+  onLifeUrge: (cb) => ipcRenderer.on('life:urge', (_e, kind) => cb(kind)),
   reset: () => ipcRenderer.invoke('chat:reset'),
   transcribe: (samples) => ipcRenderer.invoke('stt:transcribe', samples),
   voices: () => ipcRenderer.invoke('tts:voices'),

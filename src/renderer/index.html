@@ -107,6 +107,8 @@
           </select>
         </label>
         <p class="hint" id="initiativeHint"></p>
+        <label class="row switch" title="Своё настроение, скука, любопытство, распорядок дня; вспоминает, о чём вы говорили"><span>Своя жизнь и желания</span><input type="checkbox" name="innerLife" /></label>
+        <p class="hint" id="lifeHint"></p>
       </div>
       <div class="group">
         <div class="group-title">На рабочем столе</div>
@@ -115,6 +117,8 @@
           <select name="characterModel">
             <option value="shino">Шино — тёмные волосы, школьная форма</option>
             <option value="vita">Вита — белые волосы, футуристичный костюм</option>
+            <option value="neko">Нэко — кошкодевочка, говорит «мяу»</option>
+            <option value="neko2">Мия — кошкодевочка с каштановым каре, говорит «мяу»</option>
             <option value="classic">Прежняя Таси — футболка и шорты</option>
           </select>
         </label>
@@ -262,8 +266,8 @@
 
       <div class="group">
         <label class="row switch"><span>Видеть экран</span><input type="checkbox" name="seeEnabled" /></label>
-        <label class="row switch see-opt" title="Всё время знает, какое окно открыто, и каждые несколько секунд смотрит на экран своей моделью на видеокарте (Ollama)"><span>Смотреть постоянно</span><input type="checkbox" name="seeAlways" /></label>
-        <label class="row switch see-opt eyes-opt" title="По умолчанию в играх во весь экран глаза на паузе, чтобы не отнимать видеокарту у игры"><span>Смотреть и в играх во весь экран</span><input type="checkbox" name="eyesInGames" /></label>
+        <label class="row switch see-opt" title="Как Gemini Live, но без облака: каждую секунду замечает перемены на экране (смена окна, новая сцена, текст, видео), описывает их своей моделью на видеокарте (Ollama), а на вопрос про экран смотрит свежий кадр"><span>Смотреть постоянно</span><input type="checkbox" name="seeAlways" /></label>
+        <label class="row switch see-opt eyes-opt" title="По умолчанию в играх во весь экран не следит, а смотрит только когда спросишь, и сразу освобождает видеокарту. Включите, чтобы и в игре следила (описание раз в 20–30 секунд)"><span>Смотреть и в играх во весь экран</span><input type="checkbox" name="eyesInGames" /></label>
         <div class="hint eyes-status" id="eyesStatus" hidden></div>
         <label class="row switch"><span>Слышать звук компьютера</span><input type="checkbox" name="hearEnabled" /></label>
         <label class="row switch hear-opt" title="Всё время слышит речь из видео, аниме и стримов и помнит её 15 минут. Распознаёт на этом компьютере, звук никуда не уходит"><span>Слушать постоянно</span><input type="checkbox" name="hearAlways" /></label>
@@ -296,6 +300,7 @@
   </div>
 
   <script src="lipsync.js"></script>
+  <script src="confirmwords.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

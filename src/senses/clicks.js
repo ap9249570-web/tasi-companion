@@ -41,7 +41,7 @@ function start(onClick) {
   const script = SCRIPT.replace('[int]$args[0]', String(process.pid));
   child = spawn(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('./pstypes').cacheTypes(script), 'utf16le').toString('base64')],
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('../core/pstypes').cacheTypes(script), 'utf16le').toString('base64')],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   );
   child.stdout.setEncoding('utf8');

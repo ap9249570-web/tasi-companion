@@ -561,8 +561,8 @@ async function readChat(arg) {
 // её видно и можно поправить или удалить на вкладке «Память». Только если память включена.
 function rememberContact(query, app, name) {
   try {
-    if (!require('./settings').load().memoryEnabled) return null;
-    const memory = require('./memory');
+    if (!require('../core/settings').load().memoryEnabled) return null;
+    const memory = require('../talk/memory');
     const who = String(query || '').trim();
     // Запрос — это имя с ошибкой («Sunshine» вместо «Sunshyne»): запоминаем правильное имя
     // и исправляем его в уже сохранённых фактах, чтобы ошибка не повторялась.

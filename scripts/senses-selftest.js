@@ -7,8 +7,8 @@ const path = require('path');
 app.setPath('userData', path.join(app.getPath('appData'), 'tasi'));
 
 app.whenReady().then(async () => {
-  const senses = require('../src/senses');
-  const settings = { ...require('../src/settings').load(), seeEnabled: true, hearEnabled: true };
+  const senses = require('../src/senses/senses');
+  const settings = { ...require('../src/core/settings').load(), seeEnabled: true, hearEnabled: true };
   const ok = (name, cond, extra = '') => {
     if (!cond) process.exitCode = 1;
     console.log(`${cond ? 'OK  ' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`);
@@ -34,7 +34,7 @@ app.whenReady().then(async () => {
     console.log('     ' + look.text.split('\n').slice(0, 3).join('\n     ').slice(0, 400));
 
     // Постоянные глаза: своя модель на видеокарте (Ollama) или облако.
-    const eyes = require('../src/eyes');
+    const eyes = require('../src/senses/eyes');
     const eng = await eyes.checkEngine(settings);
     ok('постоянные глаза: есть модель зрения', eng.kind !== 'none', eng.kind === 'local' ? `своя: ${eng.model}` : eng.kind === 'cloud' ? 'только облако (Ollama не найдена)' : '');
     // Быстрые кадры: невидимое окно держит поток экрана, главный процесс не стопорится.
@@ -57,7 +57,7 @@ app.whenReady().then(async () => {
         times.push(Date.now() - t);
       }
       clearInterval(beat);
-      ok('быстрые кадры через невидимое окно', f.fast && f.sig.length === 576 && f.jpeg.length > 1000, `${times.join('/')} мс, JPEG ${Math.round(f.jpeg.length / 1024)} КБ`);
+      ok('быстрые кадры через невидимое окно', f.fast && f.sig.length === 64 * 36 && f.jpeg.length > 1000, `${times.join('/')} мс, JPEG ${Math.round(f.jpeg.length / 1024)} КБ`);
       ok('главный поток не стопорится на кадрах', maxLag < 150, `макс. задержка ${maxLag} мс`);
       eyes.stop();
     }

@@ -136,4 +136,24 @@ function sampleVariants(name) {
   return [...v].filter((x) => x !== n);
 }
 
-module.exports = { fixName, mishearingHint, isMishearing, addressed };
+// Браузер Brave распознаватель слышит как «Брейл», «Блейз», «брейня», «Брейн»… Похожее слово меняем на Brave,
+// только когда речь о браузере: рядом «браузер», «открой», «в/через», «сайт», «ютуб», «вкладка».
+const BRAVE = /^(бр[еэ]йв\S*|бр[еэ]йл\S*|бл[еэ]йз\S*|бр[еэ]йн\S*|бр[еэ]йз\S*|бл[еэ]йв\S*|брав[еэ]|brave\S*|brail\S*|blaze\S*|brain\S*)$/i;
+const BRAVE_SURE = /^(бр[еэ]йв\S*|бл[еэ]йв\S*|brave\S*)$/i;
+const BROWSER_CTX = /^(браузер\S*|откр\S*|запуст\S*|развер\S*|сверн\S*|закр\S*|покаж\S*|в|во|через|сайт\S*|ютуб\S*|youtube|вкладк\S*|зайди|поиск\S*|видео|ролик\S*)$/i;
+
+function fixBrave(text) {
+  if (!text) return text;
+  const words = [...String(text).matchAll(WORD)];
+  let out = '';
+  let last = 0;
+  words.forEach((m, i) => {
+    const w = m[0];
+    const near = [words[i - 2], words[i - 1], words[i + 1], words[i + 2]].some((x) => x && BROWSER_CTX.test(x[0]));
+    out += text.slice(last, m.index) + (BRAVE.test(w) && (BRAVE_SURE.test(w) || near) ? 'Brave' : w);
+    last = m.index + w.length;
+  });
+  return out + text.slice(last);
+}
+
+module.exports = { fixName, fixBrave, mishearingHint, isMishearing, addressed };

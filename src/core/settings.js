@@ -14,6 +14,7 @@ const DEFAULTS = {
   mode: 'chatty', // work (рабочий) | quiet (тихий) | chatty (разговорный)
   initiative: 'rare', // off | rare | normal | often — как часто заговаривать первым
   swearing: false, // можно ли ей материться и говорить без фильтров (вкладка «Персонаж»)
+  userGender: '', // m | f — пол пользователя, понятый по его словам («я понял»); пусто — неизвестно
   autoSpeak: true,
   speechRate: 1.0,
   voice: 'neural:irina', // neural:<id> — нейросетевой голос, иначе имя голоса Windows
@@ -21,11 +22,11 @@ const DEFAULTS = {
   fishVoiceTitle: '',
   provider: '', // claude | nvidia | local; пусто — выбрать автоматически по сохранённому ключу
   nvidiaModel: 'deepseek-ai/deepseek-v4-flash',
-  localModel: '', // своя модель в Ollama (provider local), например llama3.1:8b — src/local.js
+  localModel: '', // своя модель в Ollama (provider local), например llama3.1:8b — src/talk/local.js
   webEnabled: true, // доступ к интернету: поиск, новости, погода, чтение страниц
   pcEnabled: true, // управление компьютером: программы, сайты, таймеры, громкость, окна (только белый список)
   pcFiles: true, // доступ к файлам: поиск и разрешённые действия в папках пользователя
-  // «Хозяйничать на компьютере» (src/pcplay.js, src/focus.js): всё выключено, пока пользователь сам не включит.
+  // «Хозяйничать на компьютере» (src/pc/pcplay.js, src/pc/focus.js): всё выключено, пока пользователь сам не включит.
   pcControl: false, // главный выключатель: без него ни одно действие ниже не выполняется
   pcOpen: false, // открывать файлы и папки, показывать их в Проводнике
   pcMinimize: false, // сворачивать окно, когда отвлёкся (строгий режим)
@@ -46,12 +47,13 @@ const DEFAULTS = {
   memoryEnabled: true, // запоминать важное о пользователе между разговорами
   alwaysListen: false, // микрофон всегда включён, отвечать, когда зовут по имени
   bargeIn: true, // можно перебить голосом: начал говорить — она замолкает и слушает (src/renderer/renderer.js, barge)
-  backchannel: true, // изредка «угу»/«понимаю» в паузах, пока человек говорит (src/listen.js, backchannel)
+  backchannel: true, // изредка «угу»/«понимаю» в паузах, пока человек говорит (src/voice/listen.js, backchannel)
   convoSeconds: 60, // беседа без имени после обращения: сколько секунд тишины до её конца (0 — без беседы)
   characterEnabled: true, // 3D-персонаж на рабочем столе
-  characterModel: 'shino', // внешность: shino | vita | classic (src/character/MODEL-LICENSE.md)
+  characterModel: 'shino', // внешность: shino | vita | neko | neko2 | classic (src/character/MODEL-LICENSE.md)
   characterWalk: true, // гуляет по экрану сама
-  deskPlay: true, // иногда играет со значками рабочего стола и кладёт их на место (src/desk.js)
+  innerLife: true, // своё настроение и желания: сама решает, чего хочет (src/core/life.js)
+  deskPlay: true, // иногда играет со значками рабочего стола и кладёт их на место (src/pc/desk.js)
   characterWindows: true, // залезает на активное окно, прячется в полноэкранных играх и видео
   githubAlerts: false, // звук и фраза, когда на GitHub появился новый PR (Клод закончил работу) или PR влили
   characterHeight: 400, // высота окна персонажа в пикселях (200–720)

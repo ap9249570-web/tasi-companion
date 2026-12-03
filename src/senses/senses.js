@@ -7,9 +7,9 @@
 // что сейчас играет, из системного плеера Windows (YouTube в браузере, Spotify, Яндекс Музыка…).
 const { desktopCapturer, screen } = require('electron');
 const Anthropic = require('@anthropic-ai/sdk');
-const pc = require('./pc');
-const stt = require('./stt');
-const hearing = require('./hearing');
+const pc = require('../pc/pc');
+const stt = require('../voice/stt');
+const hearing = require('../voice/hearing');
 
 const WIN = process.platform === 'win32';
 const MARK = pc.MARK;
@@ -424,7 +424,7 @@ async function hearRecent(sec) {
   }
 }
 
-// ---------- для постоянных глаз (src/eyes.js), когда своей модели нет ----------
+// ---------- для постоянных глаз (src/senses/eyes.js), когда своей модели нет ----------
 
 function cloudReady(settings) {
   return visionProvider(settings) === 'nvidia' ? Boolean(settings.nvidiaKey) : Boolean(settings.apiKey || process.env.ANTHROPIC_API_KEY);

@@ -20,7 +20,9 @@ const med = (xs) => {
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 
-const src = (m) => require(path.join(__dirname, '..', 'src', m));
+// Где лежит модуль после раскладки src по папкам.
+const DIRS = { settings: 'core', chat: 'talk', memory: 'talk', tts: 'voice', stt: 'voice', listen: 'voice' };
+const src = (m) => require(path.join(__dirname, '..', 'src', DIRS[m.replace(/[.]js$/, '')], m));
 
 // Голос Ирины → 16 кГц моно.
 async function speech(tts, text) {

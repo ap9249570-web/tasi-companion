@@ -13,7 +13,9 @@ const localModel = arg('local') || 'gemma3:4b';
 app.disableHardwareAcceleration();
 app.on('window-all-closed', () => {});
 
-const src = (m) => require(path.join(__dirname, '..', 'src', m));
+// Где лежит модуль после раскладки src по папкам.
+const DIRS = { settings: 'core', chat: 'talk', memory: 'talk', tts: 'voice', stt: 'voice', listen: 'voice' };
+const src = (m) => require(path.join(__dirname, '..', 'src', DIRS[m.replace(/[.]js$/, '')], m));
 
 const DOMINANT =
   'Дерзкая, властная и доминирующая девушка. Говорит уверенно, с напором и сарказмом, матерится, ' +

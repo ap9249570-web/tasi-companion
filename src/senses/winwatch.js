@@ -90,7 +90,7 @@ const SHELL = /^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd|NotifyIcon
 
 let child = null;
 let buffer = '';
-// Кто слушает: персонаж (залезает на окна) и строгий режим (src/focus.js). Процесс PowerShell один на всех.
+// Кто слушает: персонаж (залезает на окна) и строгий режим (src/pc/focus.js). Процесс PowerShell один на всех.
 const listeners = new Map();
 let latest = null; // последнее активное окно (не Tasi), для тех, кто подписался позже
 
@@ -112,7 +112,7 @@ function spawnChild() {
   const script = SCRIPT.replace('[int]$args[0]', String(process.pid));
   child = spawn(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('./pstypes').cacheTypes(script), 'utf16le').toString('base64')],
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('../core/pstypes').cacheTypes(script), 'utf16le').toString('base64')],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   );
   const watcher = child;

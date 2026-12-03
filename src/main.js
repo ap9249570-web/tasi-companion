@@ -1,23 +1,28 @@
 const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, session, screen, shell, powerMonitor, Notification, desktopCapturer, webContents } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const settingsStore = require('./settings');
-const { ChatSession, listNvidiaModels } = require('./chat');
-const stt = require('./stt');
-const tts = require('./tts');
-const { fixName, addressed, isMishearing } = require('./namefix');
-const listen = require('./listen');
-const memory = require('./memory');
-const { memorizeLater } = require('./memorize');
-const mascot = require('./mascot');
-const pc = require('./pc');
-const senses = require('./senses');
-const eyes = require('./eyes');
-const hearing = require('./hearing');
-const updates = require('./updates');
-const local = require('./local');
-const focus = require('./focus');
-const desk = require('./desk');
+// Журнал ошибок подключаем первым, чтобы он ловил ошибки и при загрузке остальных модулей.
+require('./core/log').start(app);
+const settingsStore = require('./core/settings');
+const { ChatSession, listNvidiaModels, userGender } = require('./talk/chat');
+const stt = require('./voice/stt');
+const tts = require('./voice/tts');
+const { fixName, fixBrave, addressed, isMishearing } = require('./talk/namefix');
+const listen = require('./voice/listen');
+const memory = require('./talk/memory');
+const { memorizeLater } = require('./talk/memorize');
+const mascot = require('./character/mascot');
+const pc = require('./pc/pc');
+const senses = require('./senses/senses');
+const eyes = require('./senses/eyes');
+const hearing = require('./voice/hearing');
+const updates = require('./core/updates');
+const local = require('./talk/local');
+const focus = require('./pc/focus');
+const desk = require('./pc/desk');
+const { Life } = require('./core/life');
+const incall = require('./senses/incall');
+const winwatch = require('./senses/winwatch');
 
 // Размеры мини-окна: компактное и развёрнутое (с историей переписки).
 const WIDTH = 380;
@@ -164,6 +169,7 @@ function trayMenu() {
     { label: 'Видеть экран', type: 'checkbox', checked: true, visible: Boolean(s.seeEnabled), click: () => saveSettings({ seeEnabled: false }) },
     { label: 'Слышать звук компьютера', type: 'checkbox', checked: true, visible: Boolean(s.hearEnabled), click: () => saveSettings({ hearEnabled: false }) },
     { type: 'separator' },
+    { label: 'Журнал ошибок', click: () => require('./core/log').file && shell.openPath(require('./core/log').file) },
     { label: 'Выход', click: () => app.quit() },
   ]);
 }
@@ -218,6 +224,7 @@ app.whenReady().then(() => {
   mascot.init({ showChat, hideAll, saveSettings, shouldShow: () => !allHidden, onClicked: () => focus.cancel('click') });
   initFocus();
   desk.init(() => settingsStore.load());
+  startLife();
   applyCharacter(settingsStore.load());
   globalShortcut.register('CommandOrControl+Shift+Space', toggleWindow);
   pc.initTimers(timerFired);
@@ -299,8 +306,16 @@ const bodyAction = (name) => mascot.send('char:act', name);
 ipcMain.handle('chat:send', async (e, text) => {
   const s = settingsStore.load();
   if (s.memoryEnabled) s.memory = memory.promptBlock();
+  if (life && s.innerLife !== false) {
+    life.heard(String(text));
+    s.life = life.promptLine();
+  }
   s.body = mascot.bodyNote();
-  if (s.seeEnabled && s.seeAlways) s.seenLog = eyes.contextText();
+  if (s.seeEnabled && s.seeAlways) {
+    // Вопрос про экран — сначала свежий кадр под эти слова (своей моделью, не дольше 5 с), потом ответ.
+    if (await eyes.fresh(String(text))) e.sender.send('senses:glanced', ['ЭКРАН'], false);
+    s.seenLog = eyes.contextText();
+  }
   if (hearing.isOn()) s.seenLog = [s.seenLog, hearing.contextText()].filter(Boolean).join('\n\n');
   const sender = e.sender;
   const res = await chat.send(
@@ -326,6 +341,9 @@ ipcMain.handle('chat:send', async (e, text) => {
     settingsStore.save({ nvidiaModel: res.modelChanged });
     s.nvidiaModel = res.modelChanged;
   }
+  // Пол пользователя, понятый по его словам («я понял»), запоминаем: в новом разговоре он нужен с первой реплики.
+  const gender = userGender(chat.messages, s.userGender);
+  if (gender && gender !== s.userGender) settingsStore.save({ userGender: gender });
   // В фоне обновляем память по этому обмену репликами.
   if (s.memoryEnabled && !res.aborted && res.text) {
     memorizeLater(s, String(text), res.text)
@@ -338,7 +356,7 @@ ipcMain.handle('chat:send', async (e, text) => {
 });
 
 // ---- Управление компьютером ----
-// Действие из белого списка (src/pc.js). Интерфейс показывает строку «Запускаю: …» и, если нужно,
+// Действие из белого списка (src/pc/pc.js). Интерфейс показывает строку «Запускаю: …» и, если нужно,
 // карточку «Да / Нет». Ответ ждём не дольше двух минут, молчание — это «нет».
 const confirms = new Map();
 let confirmSeq = 0;
@@ -430,7 +448,7 @@ async function runSense(sender, s, cmd, signal) {
   return r;
 }
 
-// Строгий режим (src/focus.js): предупреждение с отсчётом в чате, вслух и телом персонажа.
+// Строгий режим (src/pc/focus.js): предупреждение с отсчётом в чате, вслух и телом персонажа.
 // Чат показываем без фокуса (showInactive): иначе активным станет Tasi, а не окно, которое надо свернуть.
 function initFocus() {
   const toChat = (channel, value) => {
@@ -517,6 +535,11 @@ ipcMain.handle('chat:proactive', async (_e, streak) => {
   if (!win || !win.isVisible()) return null;
   if (powerMonitor.getSystemIdleTime() > 120) return null; // человек отошёл
   if (s.memoryEnabled) s.memory = memory.promptBlock();
+  if (life && s.innerLife !== false) {
+    if (Number(streak) > 0) life.ignored(); // прошлую реплику первой оставили без ответа
+    s.urge = life.takeUrge();
+    s.life = life.promptLine();
+  }
   try {
     s.body = mascot.bodyNote();
     // «Иногда комментировать самой»: только в разговорном режиме, в рабочем и тихом не отвлекаем.
@@ -526,12 +549,57 @@ ipcMain.handle('chat:proactive', async (_e, streak) => {
       s.seen = await senses.glance(s);
       if (!win?.webContents.isDestroyed()) win?.webContents.send('senses:glanced', ['ЭКРАН', 'ЗВУК'], false);
     }
-    return await chat.proactive(s, Number(streak) || 0, bodyAction);
+    const text = await chat.proactive(s, Number(streak) || 0, bodyAction);
+    if (text && life) life.did('talk');
+    return text;
   } catch (err) {
     console.warn('proactive:', err?.message || err);
     return null;
   }
 });
+
+// ---- Внутренняя жизнь (src/core/life.js) ----
+// Раз в минуту: время идёт (скука, желание поболтать, сонливость по часам), и она решает, чего хочет.
+// Говорить — через инициативу окна чата (life:urge), двигаться — через тело (char:want),
+// поиграть со значком — через desk.playOnce (значок всегда возвращается на место).
+// Не лезет: игра или видео во весь экран, звонок (микрофон занят другой программой), всё скрыто.
+let life = null;
+let screenChanged = false;
+function startLife() {
+  life = new Life({ file: path.join(app.getPath('userData'), 'life.json') });
+  const every = (Number(process.env.TASI_LIFE_SECONDS) || 60) * 1000; // для проверки можно чаще
+  setInterval(() => lifeTick().catch((err) => console.warn('life:', err?.message || err)), every);
+}
+async function lifeTick() {
+  const s = settingsStore.load();
+  if (!life || s.innerLife === false) return;
+  const idle = powerMonitor.getSystemIdleTime();
+  life.tick({ userIdleSec: idle, screenChanged });
+  screenChanged = false;
+  const fullscreen = Boolean(winwatch.latest()?.full);
+  if (process.env.TASI_DEBUG_LIFE) console.warn('life tick', { idle, fullscreen, call: await incall.inCall(), hidden: allHidden, ready: settingsStore.publicView(s).ready });
+  if (allHidden || !settingsStore.publicView(s).ready || fullscreen || (await incall.inCall())) return life.save();
+  const want = life.decide({
+    mode: s.mode,
+    initiative: s.initiative,
+    userIdleSec: idle,
+    senseComments: s.mode === 'chatty' && s.senseComments && (s.seeEnabled || s.hearEnabled),
+    deskPlay: s.deskPlay,
+    walk: s.characterWalk,
+    memory: s.memoryEnabled ? memory.list() : null,
+  });
+  if (want) require('./core/log').write('INFO', `life: хочет ${want.kind} (${life.summary()})`);
+  if (want?.talk) {
+    if (win && !win.webContents.isDestroyed()) win.webContents.send('life:urge', want.kind);
+  } else if (want?.kind === 'play_icon') {
+    if (await desk.playOnce(true)) life.did('play_icon');
+  } else if (want) {
+    mascot.send('char:want', want.kind);
+    life.did(want.kind);
+  }
+  life.save();
+}
+ipcMain.handle('life:summary', () => (life ? life.summary() : ''));
 
 ipcMain.handle('chat:stop', () => chat.stop());
 // Её перебили голосом: прервать ответ и оставить в истории только то, что она успела сказать вслух.
@@ -541,7 +609,7 @@ ipcMain.handle('chat:reset', () => chat.reset());
 
 ipcMain.handle('stt:transcribe', async (_e, audio) => {
   const samples = audio instanceof Float32Array ? audio : new Float32Array(audio);
-  return fixName(await stt.transcribe(samples), settingsStore.load().name);
+  return fixBrave(fixName(await stt.transcribe(samples), settingsStore.load().name));
 });
 
 // Пока человек говорит, заранее открываем соединения с ИИ и облачным голосом: TLS-рукопожатие
@@ -558,7 +626,7 @@ function warmNetwork() {
 }
 
 // ---- Голосовой ввод: «Всегда слушать» и кнопка микрофона ----
-// Звук приходит кусками, src/listen.js решает, когда человек договорил. Пока длится пауза, фраза
+// Звук приходит кусками, src/voice/listen.js решает, когда человек договорил. Пока длится пауза, фраза
 // уже распознаётся (пробно), поэтому к концу паузы текст обычно готов и второй раз не нужен.
 // Если фразы идут быстрее, чем распознаются (телевизор, разговор рядом), очередь не копим:
 // ждут не больше двух последних, иначе ответ на «Таси, …» пришёл бы через минуты.
@@ -579,7 +647,7 @@ async function drainListen() {
       try {
         const name = settingsStore.load().name;
         const raw = phrase.text != null ? phrase.text : await stt.transcribe(phrase.samples);
-        const text = fixName(raw, name);
+        const text = fixBrave(fixName(raw, name));
         if (!sender.isDestroyed() && (text || mic)) {
           const named = text && addressed(text, name);
           sender.send('listen:heard', { text: named || text, named: Boolean(named), startedAt: phrase.startedAt, mic });
@@ -636,16 +704,17 @@ ipcMain.on('listen:audio', (e, audio) => {
 ipcMain.on('listen:echo', (_e, ms) => listen.echoed(Number(ms) || 0));
 
 // Сброс: компаньон договорил, режим выключили или поставили на паузу. Всё, что ждало
-// распознавания, сказано до этого момента — отвечать на это уже поздно. mic — началась запись по кнопке.
+// распознавания, сказано до этого момента — отвечать на это уже поздно. mic — началась запись по кнопке;
+// 'tail' — человек заговорил на её последних словах: звук с начала его речи присылают заново, обрывком он не считается.
 ipcMain.on('listen:reset', (_e, mic) => {
   listenError = ''; // после перезапуска снова сообщим об ошибке, если она повторится
   listenWaiting = [];
-  listenMic = Boolean(mic);
-  listen.reset(listenMic);
+  listenMic = mic === true;
+  listen.reset(Boolean(mic));
 });
 
 // Перебивание: пока компаньон говорит или думает, окно присылает звук сюда, а мы отвечаем,
-// слышна ли в нём речь (src/listen.js, отдельный VAD). Остальное решает окно: эхо ли это и перебили ли.
+// слышна ли в нём речь (src/voice/listen.js, отдельный VAD). Остальное решает окно: эхо ли это и перебили ли.
 let bargeError = false;
 ipcMain.on('barge:audio', (e, audio) => {
   const samples = audio instanceof Float32Array ? audio : new Float32Array(audio);
@@ -681,7 +750,7 @@ ipcMain.on('listen:flush', (e) => {
   queuePhrases(sender, [one]);
 });
 
-// ---- Постоянное зрение (src/eyes.js) ----
+// ---- Постоянное зрение (src/senses/eyes.js) ----
 eyes.init({
   settings: () => settingsStore.load(),
   // Не смотрим, когда всё скрыто (Ctrl+Shift+Space) и когда человек давно не трогал компьютер.
@@ -693,7 +762,10 @@ eyes.init({
     : mascot.handled() ? 'её держат мышкой'
     : '',
   // Сменилось приложение — значок мигнёт, а в разговорном режиме можно отозваться пораньше.
-  onChange: (newApp) => win && !win.webContents.isDestroyed() && win.webContents.send('senses:glanced', ['ЭКРАН'], newApp),
+  onChange: (newApp) => {
+    screenChanged = true; // любопытство (src/core/life.js)
+    if (win && !win.webContents.isDestroyed()) win.webContents.send('senses:glanced', ['ЭКРАН'], newApp);
+  },
   onState: (st) => win && !win.webContents.isDestroyed() && win.webContents.send('eyes:status', st),
 });
 ipcMain.handle('eyes:status', () => eyes.status());
@@ -709,7 +781,7 @@ ipcMain.on('ears:reset', () => {
   hearing.resetStream();
 });
 
-// ---- Постоянный слух (src/hearing.js) ----
+// ---- Постоянный слух (src/voice/hearing.js) ----
 hearing.init({
   settings: () => settingsStore.load(),
   // Пауза, когда всё скрыто и когда компьютер давно никто не трогал (фильм, забытый на ночь).

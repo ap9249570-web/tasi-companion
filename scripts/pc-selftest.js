@@ -7,7 +7,7 @@ const path = require('path');
 app.setPath('userData', path.join(app.getPath('appData'), 'tasi'));
 
 app.whenReady().then(async () => {
-  const pc = require('../src/pc');
+  const pc = require('../src/pc/pc');
   const ok = (name, cond, extra = '') => {
     if (!cond) process.exitCode = 1; // чтобы падение было видно и по коду выхода
     console.log(`${cond ? 'OK  ' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`);
@@ -50,8 +50,8 @@ app.whenReady().then(async () => {
     }
 
     if (process.argv.includes('--model')) {
-      const { ChatSession } = require('../src/chat');
-      const s = require('../src/settings').load();
+      const { ChatSession } = require('../src/talk/chat');
+      const s = require('../src/core/settings').load();
       s.webEnabled = false;
       console.log(`\nИИ: ${s.provider} ${s.provider === 'nvidia' ? s.nvidiaModel : ''}`);
       for (const q of ['Таси, открой блокнот', 'поставь таймер на 5 минут, чай', 'найди мою курсовую в ворде', 'сделай потише', 'удали файл отчёт.docx на рабочем столе', 'выключи компьютер', 'отправь маме сообщение в телеграм', 'а теперь можешь включить, пожалуйста, видео, чтобы оно запустилось', 'поставь видео на паузу']) {
@@ -66,19 +66,27 @@ app.whenReady().then(async () => {
     }
     // --video: «включи … на YouTube» с настоящим поиском; сайт не открывается, только показывается команда.
     if (process.argv.includes('--video')) {
-      const { ChatSession } = require('../src/chat');
-      const s = require('../src/settings').load();
+      const { ChatSession } = require('../src/talk/chat');
+      const s = require('../src/core/settings').load();
       s.webEnabled = true;
       s.pcEnabled = true;
-      for (const q of ['включи Саззи снежный человек на YouTube', 'поставь мне мультик Сази снежный человек']) {
-        const chat = new ChatSession();
+      const yt = require('../src/talk/youtube');
+      const v = await yt.pick('Юджин');
+      ok('ролик YouTube по запросу', v && /watch\?v=/.test(v.url), v && v.title);
+      const v2 = await yt.pick('другое');
+      ok('«другое» — другой ролик', v2 && v2.id !== v.id, v2 && v2.title);
+      const { fixBrave } = require('../src/talk/namefix');
+      ok('«в Брейл» → Brave', fixBrave('открой ютуб в Брейл') === 'открой ютуб в Brave');
+      const chat = new ChatSession();
+      for (const q of ['включи Саззи снежный человек на YouTube', 'открой видео Юджина на ютубе', 'давай другое видео', fixBrave('открой вк в Блейз')]) {
         const steps = [];
         const res = await chat.send(s, q, () => {}, (ev) => ev.stage === 'start' && steps.push(`[[${ev.kind}: ${ev.arg}]]`), () => {}, async (cmd) => {
           steps.push(cmd.raw);
-          return { ok: true, text: cmd.kind === 'САЙТ' ? `в браузере открыт сайт ${cmd.arg}.` : 'готово (проверка).' };
+          return { ok: true, text: /САЙТ|ВИДЕО/.test(cmd.kind) ? `открыто: ${cmd.arg}.` : 'готово (проверка).' };
         });
-        const sites = steps.filter((c) => c.startsWith('[[САЙТ'));
-        ok(`«${q}» открывает одно видео`, sites.length === 1 && /youtube\.com|youtu\.be/.test(sites[0]), sites.join(' ') || 'САЙТ не открыт');
+        const sites = steps.filter((c) => /^\[\[(САЙТ|ВИДЕО)/.test(c));
+        const want = / вк /.test(q) ? /САЙТ: .*vk.*Brave/i : /^\[\[ВИДЕО/;
+        ok(`«${q}» → одна команда`, sites.length === 1 && want.test(sites[0]), sites.join(' ') || 'не открыто');
         console.log(`  шаги: ${steps.join(' → ')}\n  ответ: ${res.text.replace(/\s+/g, ' ').slice(0, 300)}`);
       }
     }

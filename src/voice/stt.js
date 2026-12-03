@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const sherpa = require('sherpa-onnx-node');
-const { modelsDir } = require('./models');
+const { modelsDir } = require('../core/models');
 
 let recognizerPromise = null;
 let giga = false; // загружена GigaAM (а не запасной Whisper)

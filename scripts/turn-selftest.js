@@ -1,6 +1,6 @@
-// Самопроверка определения конца реплики и коротких реакций (src/listen.js), без микрофона: node scripts/turn-selftest.js
+// Самопроверка определения конца реплики и коротких реакций (src/voice/listen.js), без микрофона: node scripts/turn-selftest.js
 const assert = require('assert');
-const { finished, asksToWait, drawl, reaction } = require('../src/listen');
+const { finished, asksToWait, drawl, reaction } = require('../src/voice/listen');
 
 const RATE = 16000;
 // Синтетический «голос»: тон f0 (Гц, функция времени) с гармониками, громкость amp(t).

@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const sherpa = require('sherpa-onnx-node');
-const { modelsDir } = require('./models');
+const { modelsDir } = require('../core/models');
 const stt = require('./stt');
 
 const RATE = 16000;

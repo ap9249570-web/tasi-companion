@@ -1,9 +1,13 @@
 // Постоянные глаза («Смотреть постоянно»).
 // 1. Мгновенные события: фоновый PowerShell сообщает, какое окно сейчас активно (программа, заголовок
 //    вкладки, во весь экран ли), а раз в 20 секунд — что играет в плеере Windows.
-// 2. Картинка: каждые несколько секунд снимок экрана смотрит своя модель зрения на видеокарте
-//    (Ollama, без интернета). Если кадр почти не изменился, модель не дёргаем. Нет Ollama — на подхвате
-//    облако NVIDIA/Claude, но редко (раз в минуту и при смене окна).
+// 2. Картинка, как в Gemini Live, но у себя: раз в секунду сверяем крошечный отпечаток экрана (почти
+//    бесплатно) и замечаем перемены — резкую смену картинки, новый текст в части экрана, идущее видео.
+//    Своя модель зрения на видеокарте (Ollama, без интернета) описывает кадр только по такому событию,
+//    при смене окна или когда пользователь спрашивает про экран (тогда — свежий кадр под его вопрос).
+//    Последние кадры держим в памяти, чтобы модель видела и «что было», и «что сейчас». Нет Ollama —
+//    на подхвате облако NVIDIA/Claude, но редко (раз в минуту и при смене окна).
+// 3. В играх во весь экран по умолчанию не следим, а смотрим только когда спросят, и сразу освобождаем видеокарту.
 // Снимки нигде не сохраняются, описания живут только в памяти. Банки, пароли и оплату не смотрим,
 // в полноэкранных играх по умолчанию ставим на паузу и освобождаем видеопамять.
 const { BrowserWindow, desktopCapturer, nativeImage, screen } = require('electron');
@@ -26,6 +30,15 @@ const SAME_FRAME_REFRESH_MS = 60000; // тот же кадр всё равно �
 // видеокарта не работала без перерыва. Новое окно — сразу.
 const SAME_WINDOW_MIN_MS = 12000;
 const KEEP_MS = 30 * 60 * 1000;
+// Детектор перемен: раз в секунду отпечаток 64×36, клетка «поменялась», если яркость сдвинулась сильнее CELL.
+const WATCH_MS = 1000;
+const CELL = 14;
+const EVENT_MIN_MS = 6000; // по событию модель смотрит не чаще раза в 6 секунд
+const MOTION_EVERY_MS = 15000; // идёт видео или игра — обновляем описание раз в 15 секунд
+const FRAMES_KEEP = 4; // последние кадры для модели (JPEG в памяти, на диск не пишем)
+const FRAMES_MS = 2 * 60 * 1000;
+// Вопрос про экран: тогда перед ответом смотрим свежий кадр. Без \b — с кириллицей он не работает.
+const ABOUT_SCREEN = /(экран|видишь|видно|смотри|посмотр|глянь|погляди|оцени|что это|что тут|что здесь|что там|что происходит|что за |кто это|кто тут|как тебе|на что|это видео|ролик|сцен|катк|игр[аеуыо]|играю|персонаж|картинк|мем|ошибк)/i;
 
 let hooks = { settings: () => ({}), paused: () => false, onChange: () => {}, onState: () => {} };
 let fg = null; // активное окно: { proc, pid, title, cls, full, x, y, w, h }
@@ -45,6 +58,13 @@ let engineCheckedAt = 0;
 let state = { running: false, reason: '' };
 let lastMedia = '';
 let mediaTimer = null;
+let watchTimer = null;
+let watchSig = null; // отпечаток прошлой секунды
+let watchBusy = false;
+let still = 0; // сколько секунд подряд экран стоит
+let motion = 0; // сглаженная доля меняющихся клеток: > 0,05 — идёт видео или игра
+let pending = ''; // замеченное событие, которое модель ещё не посмотрела
+let frames = []; // { at, key, jpeg } последние кадры, которые смотрела модель
 
 // ---------- активное окно (мгновенно) ----------
 
@@ -116,7 +136,7 @@ function startFg() {
   const script = FG_SCRIPT.replace('[int]$args[0]', String(process.pid));
   fgChild = spawn(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('./pstypes').cacheTypes(script), 'utf16le').toString('base64')],
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(require('../core/pstypes').cacheTypes(script), 'utf16le').toString('base64')],
     { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
   );
   let buf = '';
@@ -201,8 +221,10 @@ const PROMPT =
   'Названия видео, игр и сайтов бери из заголовка активного окна и текста на экране. Если название игры не видно, не угадывай его, ' +
   'напиши просто «какая-то игра» и что в ней происходит.';
 
-async function askLocal(model, jpeg, title) {
+// extra — дополнительная просьба (вопрос пользователя, что было раньше); prev — кадр, который был до этого.
+async function askLocal(model, jpeg, title, extra = '', prev = null, keep = '10m') {
   const t0 = Date.now();
+  const before = prev ? `\nПервая картинка — экран ${Math.round((Date.now() - prev.at) / 1000)} с назад, вторая — сейчас. Описывай то, что сейчас; если заметно поменялось, скажи что.` : '';
   const res = await fetch(`${OLLAMA}/api/chat`, {
     method: 'POST',
     signal: AbortSignal.timeout(45000),
@@ -210,10 +232,10 @@ async function askLocal(model, jpeg, title) {
     body: JSON.stringify({
       model,
       stream: false,
-      keep_alive: '10m',
+      keep_alive: keep,
       think: false,
-      options: { num_predict: 180, temperature: 0.2 },
-      messages: [{ role: 'user', content: `${PROMPT}${title ? `\nАктивное окно: ${title}.` : ''}`, images: [jpeg] }],
+      options: { num_predict: extra ? 240 : 180, temperature: 0.2 },
+      messages: [{ role: 'user', content: `${PROMPT}${title ? `\nАктивное окно: ${title}.` : ''}${before}${extra ? `\n${extra}` : ''}`, images: prev ? [prev.jpeg, jpeg] : [jpeg] }],
     }),
   });
   if (!res.ok) throw new Error(`Ollama ответила ${res.status}: ${(await res.text().catch(() => '')).slice(0, 160)}`);
@@ -317,9 +339,9 @@ async function look(display, width) {
   return { sig: signature(img), jpeg: width ? img.toJPEG(70).toString('base64') : '' };
 }
 
-// Отпечаток кадра 32×18 в оттенках серого: по нему видно, поменялось ли что-то на экране.
+// Отпечаток кадра 64×36 в оттенках серого: по нему видно, поменялось ли что-то на экране и где.
 function signature(img) {
-  const bmp = img.resize({ width: 32, height: 18 }).toBitmap(); // BGRA
+  const bmp = img.resize({ width: 64, height: 36 }).toBitmap(); // BGRA
   const out = new Uint8Array(bmp.length / 4);
   for (let i = 0; i < out.length; i++) out[i] = (bmp[i * 4] + bmp[i * 4 + 1] * 2 + bmp[i * 4 + 2]) >> 2;
   return out;
@@ -330,6 +352,119 @@ function frameDiff(a, b) {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
   return sum / a.length;
+}
+
+// Доля клеток отпечатка, которые заметно поменялись (0…1).
+function changedShare(a, b) {
+  if (!a || !b || a.length !== b.length) return 1;
+  let n = 0;
+  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > CELL) n++;
+  return n / a.length;
+}
+
+// Что сейчас не даёт смотреть: пауза, личное окно, игра (если в играх смотреть не разрешили). '' — можно.
+function blocked(s) {
+  const pause = hooks.paused();
+  if (pause) return pause;
+  if (fg && senses.isPrivate(fg)) return 'открыто личное окно';
+  if (privateOnScreen) return 'на экране личное окно';
+  if (inGame() && !s.eyesInGames) return 'игра во весь экран';
+  return '';
+}
+
+const inGame = () => Boolean(fg && fg.full && !MEDIA_APPS.test(fg.proc));
+
+// Раз в секунду: сверяем отпечаток с прошлой секундой и замечаем события. Модель здесь не зовём.
+async function watch() {
+  const s = hooks.settings();
+  if (watchBusy || !timer || blocked(s)) return void (watchSig = null);
+  watchBusy = true;
+  try {
+    const { sig } = await look(displayForFg(), 0);
+    const share = changedShare(sig, watchSig);
+    if (watchSig) {
+      motion = motion * 0.7 + share * 0.3;
+      // Резкая смена картинки после спокойного экрана: новая сцена, загрузка, другое видео.
+      if (share > 0.45 && still >= 2) pending = 'картинка резко сменилась';
+      // Поменялась только часть спокойного экрана: пришёл текст, открылось меню, всплыло окно.
+      else if (share > 0.01 && share < 0.3 && still >= 3 && !pending) pending = 'поменялась часть экрана';
+      still = share < 0.005 ? still + 1 : 0;
+    }
+    watchSig = sig;
+    if (pending && Date.now() - lastLookAt >= EVENT_MIN_MS) setTimeout(tick, 0);
+  } catch {
+    watchSig = null;
+  } finally {
+    watchBusy = false;
+  }
+}
+
+const moving = () => motion > 0.05;
+
+function keepFrame(key, jpeg) {
+  frames.push({ at: Date.now(), key, jpeg });
+  frames = frames.filter((f) => Date.now() - f.at < FRAMES_MS).slice(-FRAMES_KEEP);
+}
+
+// Прошлый кадр того же окна (не старше 2 минут), чтобы модель видела, что поменялось.
+function prevFrame(key) {
+  const f = frames.filter((x) => x.key === key && Date.now() - x.at > 3000 && Date.now() - x.at < FRAMES_MS);
+  return f[f.length - 1] || null;
+}
+
+function remember(key, title, desc, extra = {}) {
+  now = { at: Date.now(), title, desc, key, ...extra };
+  const last = seen[seen.length - 1];
+  if (last && last.key === key && Date.now() - last.at < 60000) seen[seen.length - 1] = now;
+  else seen.push(now);
+  seen = seen.filter((e) => Date.now() - e.at < KEEP_MS).slice(-8);
+}
+
+// Пользователь что-то сказал. Если это про экран — смотрим свежий кадр под его вопрос (своей моделью),
+// чтобы ответ был про то, что на экране сейчас, а не несколько секунд назад. В игре во весь экран это
+// единственный случай, когда глаза смотрят, и видеокарту сразу освобождаем. Ждём не дольше budget мс:
+// не успели — ответ идёт по прежнему описанию, а свежее доберётся к следующей реплике.
+async function fresh(question, budget = 5000) {
+  if (!timer || !ABOUT_SCREEN.test(String(question || ''))) return false;
+  const s = hooks.settings();
+  const why = blocked({ ...s, eyesInGames: true });
+  if (why) return false;
+  const job = (async () => {
+    for (let i = 0; busy && i < 50; i++) await new Promise((r) => setTimeout(r, 100));
+    if (busy) return false;
+    busy = true;
+    try {
+      const eng = await checkEngine(s);
+      if (eng.kind !== 'local') return false; // облако смотрит само командой ЭКРАН
+      const game = inGame() && !s.eyesInGames;
+      const { sig, jpeg } = await look(displayForFg(), 1024);
+      const key = fg ? `${fg.proc}|${fg.title}` : '';
+      const title = fg ? `«${fg.title || fg.proc}» (${fg.proc})` : '';
+      unloaded = false;
+      const desc = await askLocal(
+        eng.model,
+        jpeg,
+        title,
+        `Пользователь только что сказал: «${String(question).slice(0, 300)}». Опиши в первую очередь то, что относится к его словам.`,
+        game ? null : prevFrame(key),
+        game ? '0' : '10m'
+      );
+      if (game) unloaded = true; // keep_alive 0: Ollama сама выгрузила модель, видеокарта снова у игры
+      else keepFrame(key, jpeg);
+      lastSig = sig;
+      lastLookAt = Date.now();
+      pending = '';
+      if (!desc) return false;
+      remember(key, title, desc, { asked: true });
+      return true;
+    } catch (err) {
+      console.warn('eyes fresh:', err?.message || err);
+      return false;
+    } finally {
+      busy = false;
+    }
+  })();
+  return Promise.race([job, new Promise((r) => setTimeout(() => r(false), budget))]);
 }
 
 // ---------- главный цикл ----------
@@ -344,20 +479,12 @@ async function tick() {
   if (busy) return;
   const s = hooks.settings();
   if (!s.seeEnabled || !s.seeAlways) return;
-  const pause = hooks.paused();
-  if (pause) {
-    unload();
+  const why = blocked(s);
+  if (why) {
+    if (why !== 'открыто личное окно' && why !== 'на экране личное окно') unload(); // видеокарта нужна игре или ответу
     restEye();
-    return setState(false, pause);
-  }
-  if (fg && senses.isPrivate(fg)) {
-    restEye();
-    return setState(false, 'открыто личное окно');
-  }
-  if (fg && fg.full && !MEDIA_APPS.test(fg.proc) && !s.eyesInGames) {
-    unload(); // видеокарта нужна игре
-    restEye();
-    return setState(false, 'игра во весь экран');
+    pending = '';
+    return setState(false, why === 'игра во весь экран' ? 'игра во весь экран — смотрю, только когда спросишь' : why);
   }
   busy = true;
   try {
@@ -379,20 +506,31 @@ async function tick() {
       const gap = Date.now() - lastCloudAt;
       if (gap < CLOUD_MIN_GAP_MS || (sameWin && gap < CLOUD_EVERY_MS)) return setState(true);
     }
-    // Снимок экрана идёт в главном процессе, поэтому без нужды его не делаем: в том же окне ждём,
-    // сначала берём крошечный кадр (почти бесплатно) и только если он изменился — полноразмерный.
-    if (sameWin && Date.now() - lastLookAt < SAME_WINDOW_MIN_MS) return setState(true);
+    // В том же окне модель зовём только по делу: детектор заметил событие, идёт видео или игра
+    // (тогда раз в 15 с), или давно не смотрели. Иначе хватает отпечатка, который сверяется раз в секунду.
+    const since = Date.now() - lastLookAt;
+    const game = inGame();
+    if (sameWin) {
+      const due = pending ? since >= (game ? 20000 : pending === 'картинка резко сменилась' ? EVENT_MIN_MS : SAME_WINDOW_MIN_MS)
+        : moving() ? since >= (game ? 30000 : MOTION_EVERY_MS)
+        : since >= SAME_WINDOW_MIN_MS;
+      if (!due) return setState(true);
+    }
     const display = displayForFg();
     const { sig } = await look(display, 0);
     const diff = frameDiff(sig, lastSig);
-    if (sameWin && diff < 4 && Date.now() - lastLookAt < SAME_FRAME_REFRESH_MS) return setState(true); // ничего не поменялось
+    if (sameWin && !pending && diff < 4 && since < SAME_FRAME_REFRESH_MS) return setState(true); // ничего не поменялось
     if (hooks.paused()) return; // пока снимали, вы начали разговор или взяли её мышкой
     const { jpeg } = await look(display, 1024);
     const title = fg ? `«${fg.title || fg.proc}» (${fg.proc})` : '';
+    const event = sameWin ? pending : '';
+    pending = '';
     let desc;
     if (eng.kind === 'local') {
       unloaded = false;
-      desc = await askLocal(eng.model, jpeg, title);
+      // Тот же экран после события — покажем модели и прошлый кадр, чтобы она сказала, что поменялось.
+      desc = await askLocal(eng.model, jpeg, title, '', event ? prevFrame(key) : null);
+      keepFrame(key, jpeg);
       if (!desc) {
         badModels.add(eng.model); // модель молчит — берём следующую из скачанных
         engineCheckedAt = 0;
@@ -405,11 +543,10 @@ async function tick() {
     lastSig = sig;
     lastLookAt = Date.now();
     if (!desc) return;
-    now = { at: Date.now(), title, desc, key };
-    const last = seen[seen.length - 1];
-    if (last && last.key === key && Date.now() - last.at < 60000) seen[seen.length - 1] = now;
-    else seen.push(now);
-    seen = seen.filter((e) => Date.now() - e.at < KEEP_MS).slice(-8);
+    remember(key, title, desc, event ? { event } : {});
+    if (event) addEvent(`${event} в «${fg?.title || fg?.proc || 'окне'}»`);
+    // Новая сцена — повод, чтобы в разговорном режиме она могла отозваться пораньше (как при смене окна).
+    if (event === 'картинка резко сменилась') hooks.onChange(true);
     setState(true);
   } catch (err) {
     console.warn('eyes:', err?.message || err);
@@ -433,12 +570,14 @@ function sync() {
     startFg();
     timer = setInterval(tick, LOCAL_EVERY_MS);
     mediaTimer = setInterval(() => pollMedia().catch(() => {}), 20000);
+    watchTimer = setInterval(watch, WATCH_MS);
     engineCheckedAt = 0;
     tick();
   } else if (!on && timer) {
     clearInterval(timer);
     clearInterval(mediaTimer);
-    timer = mediaTimer = null;
+    clearInterval(watchTimer);
+    timer = mediaTimer = watchTimer = null;
     stopFg();
     unload();
     closeEye();
@@ -455,6 +594,11 @@ function forget() {
   now = null;
   lastSig = null;
   lastMedia = '';
+  watchSig = null;
+  frames = [];
+  pending = '';
+  motion = 0;
+  still = 0;
 }
 
 function stop() {
@@ -472,10 +616,11 @@ const ago = (t) => {
 // Текст для системного промпта: что она видит прямо сейчас и что было недавно.
 function contextText() {
   if (!timer) return '';
-  const lines = ['Ты постоянно видишь экран пользователя (он сам это включил): твои глаза обновляются каждые несколько секунд.'];
+  const lines = ['Ты постоянно видишь экран пользователя (он сам это включил): глаза каждую секунду замечают перемены, а описание обновляется по событию.'];
   if (fg) lines.push(`Активное окно сейчас: «${fg.title || fg.proc}» (${fg.proc})${fg.full ? ', во весь экран' : ''}.`);
   if (now) {
-    lines.push(`Что ты видишь (${ago(now.at)}): ${now.desc}`);
+    lines.push(`${now.asked ? 'Ты только что посмотрела на экран под его слова' : 'Что ты видишь'} (${ago(now.at)}): ${now.desc}`);
+    if (state.running) lines.push(moving() ? 'На экране сейчас движение (идёт видео или игра).' : 'Экран сейчас спокоен.');
     if (engine.kind === 'local') lines.push('(Это описание от твоего быстрого зрения: оно может путать названия игр и мелкий текст. Заголовок окна точнее.)');
   }
   else if (state.reason) lines.push(`Картинку сейчас не смотришь: ${state.reason}.`);
@@ -504,7 +649,7 @@ function status() {
       : engine.kind === 'cloud'
         ? 'облако (Ollama не найдена): раз в минуту и при смене окна'
         : 'нет модели зрения';
-  return { on: true, running: state.running, text: state.running ? `смотрит: ${where}` : `пауза: ${state.reason || '…'}`, engine: engine.kind };
+  return { on: true, running: state.running, text: state.running ? `следит каждую секунду, описывает по событию: ${where}` : `пауза: ${state.reason || '…'}`, engine: engine.kind };
 }
 
-module.exports = { init, sync, stop, eyeDisplayFor, look, forget, contextText, latestLine, status, signature, frameDiff, checkEngine, askLocal, grab, LOCAL_MODELS };
+module.exports = { init, sync, stop, eyeDisplayFor, look, fresh, forget, contextText, latestLine, status, signature, frameDiff, changedShare, checkEngine, askLocal, grab, ABOUT_SCREEN, LOCAL_MODELS };

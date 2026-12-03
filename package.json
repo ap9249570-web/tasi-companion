@@ -1,13 +1,14 @@
 {
   "name": "tasi",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Tasi — ИИ-компаньон для рабочего стола",
   "main": "src/main.js",
   "private": true,
   "scripts": {
     "start": "electron .",
     "test:pcctl": "node scripts/pcctl-selftest.js",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/chat.js && node --check src/web.js && node --check src/pc.js && node --check src/messenger.js && node --check src/stt.js && node --check src/tts.js && node --check src/models.js && node --check src/settings.js && node --check src/namefix.js && node --check src/listen.js && node --check src/memory.js && node --check src/memorize.js && node --check src/renderer/lipsync.js && node --check src/renderer/renderer.js && node --check scripts/fetch-models.mjs && node --check src/mascot.js && node --check src/clicks.js && node --check src/character/preload.js && node --check src/character/character.js && node --check scripts/build-character.mjs && node --check scripts/pc-selftest.js && node --check scripts/messenger-selftest.js && node --check src/senses.js && node --check scripts/senses-selftest.js && node --check src/eyes.js && node --check src/updates.js && node --check src/hearing.js && node --check src/local.js && node --check scripts/latency-bench.js && node --check src/pcplay.js && node --check src/focus.js && node --check src/desk.js && node --check src/pstypes.js && node --check src/winwatch.js && node --check scripts/pcctl-selftest.js && node --check scripts/pcctl-testwin.js && node --check scripts/turn-selftest.js",
+    "check": "node scripts/check.js",
+    "test": "node --test tests/",
     "dist:win": "npm run fetch-models && electron-builder --win portable --x64",
     "fetch-models": "node scripts/fetch-models.mjs",
     "build:character": "node scripts/build-character.mjs"

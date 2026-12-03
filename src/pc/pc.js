@@ -14,7 +14,7 @@ const WIN = process.platform === 'win32';
 
 function powershell(script, timeout = 15000, env = null) {
   return new Promise((resolve, reject) => {
-    const full = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = "Stop"\n' + require('./pstypes').cacheTypes(script);
+    const full = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = "Stop"\n' + require('../core/pstypes').cacheTypes(script);
     const encoded = Buffer.from(full, 'utf16le').toString('base64');
     // Командная строка Windows — не больше 32 767 символов. Длинный скрипт (Telegram) туда не влезает
     // (spawn ENAMETOOLONG), поэтому он идёт через временный .ps1 (UTF-8 с BOM, иначе PowerShell 5 портит кириллицу).
@@ -67,7 +67,7 @@ const APP_ALIASES = {
   телеграмм: 'telegram', ворд: 'word', эксель: 'excel', ексель: 'excel', 'повер поинт': 'powerpoint', пауэрпоинт: 'powerpoint',
   спотифай: 'spotify', вскод: 'visual studio code', 'вс код': 'visual studio code', 'вижуал студио код': 'visual studio code',
   'визуал студио код': 'visual studio code', 'вижуал студио': 'visual studio', фаерфокс: 'firefox', файрфокс: 'firefox',
-  мозилла: 'firefox', эдж: 'edge', едж: 'edge', 'яндекс браузер': 'yandex', яндекс: 'yandex', обс: 'obs', вацап: 'whatsapp',
+  мозилла: 'firefox', брейв: 'brave', брэйв: 'brave', эдж: 'edge', едж: 'edge', 'яндекс браузер': 'yandex', яндекс: 'yandex', обс: 'obs', вацап: 'whatsapp',
   ватсап: 'whatsapp', вотсап: 'whatsapp', зум: 'zoom', скайп: 'skype', фотошоп: 'photoshop', блендер: 'blender',
   'эпик геймс': 'epic games', эпик: 'epic games', майнкрафт: 'minecraft', дота: 'dota', 'дота 2': 'dota 2', 'вин рар': 'winrar',
   винрар: 'winrar', торрент: 'torrent', 'ноушен': 'notion', обсидиан: 'obsidian', 'вк': 'vk', 'кс': 'counter strike',
@@ -188,8 +188,53 @@ async function openApp(arg) {
 
 // ---------- сайты ----------
 
-async function openSite(arg) {
-  let url = String(arg).trim();
+// Браузер, если пользователь его назвал («открой в Brave»): запускаем его самого, иначе — браузер по умолчанию.
+const BROWSER_EXE = {
+  brave: ['BraveSoftware\\Brave-Browser\\Application\\brave.exe'],
+  chrome: ['Google\\Chrome\\Application\\chrome.exe'],
+  edge: ['Microsoft\\Edge\\Application\\msedge.exe'],
+  firefox: ['Mozilla Firefox\\firefox.exe'],
+  opera: ['Programs\\Opera\\opera.exe', 'Programs\\Opera GX\\opera.exe'],
+  yandex: ['Yandex\\YandexBrowser\\Application\\browser.exe'],
+};
+function browserExe(name) {
+  const key = /brave|бр[еэ]йв/i.test(name) ? 'brave' : /chrome|хром/i.test(name) ? 'chrome' : /edge|эдж|едж/i.test(name) ? 'edge'
+    : /firefox|фаерфокс|файрфокс/i.test(name) ? 'firefox' : /opera|опер/i.test(name) ? 'opera' : /yandex|яндекс/i.test(name) ? 'yandex' : null;
+  if (!key || !WIN) return null;
+  const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
+  for (const rel of BROWSER_EXE[key]) for (const r of roots) if (fs.existsSync(path.join(r, rel))) return path.join(r, rel);
+  return null;
+}
+
+async function openUrl(href, browser) {
+  const exe = browser && browserExe(browser);
+  if (exe) launch(exe, [href]);
+  else await shell.openExternal(href);
+}
+
+// Конкретный ролик на YouTube: [[ВИДЕО: что найти | браузер]], «другое» — другой ролик по прошлому запросу.
+async function openVideo(arg) {
+  const [what, browser] = String(arg || '').split('|').map((s) => s.trim());
+  let v;
+  try {
+    v = await require('../talk/youtube').pick(what);
+  } catch (err) {
+    console.warn('pc: youtube:', err.message);
+  }
+  if (!v) return openSite(`https://www.youtube.com/results?search_query=${encodeURIComponent(what || 'видео')}|${browser || ''}`, true);
+  const same = !browser && (await inYoutubeTab(v.url));
+  if (!same) await openUrl(v.url, browser);
+  return {
+    ok: true,
+    show: `«${v.title}»`,
+    text: `в браузере ${same ? 'в уже открытой вкладке YouTube ' : ''}открыто и запущено видео «${v.title}» (${v.url}). Готово: коротко скажи пользователю, какое видео включила. ` +
+      'Если попросит другое — [[ВИДЕО: другое]].',
+  };
+}
+
+async function openSite(arg, plain = false) {
+  const [addr, browser] = String(arg).split('|').map((s) => s.trim());
+  let url = addr;
   if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = 'https://' + url;
   let u;
   try {
@@ -198,8 +243,12 @@ async function openSite(arg) {
     return { ok: false, text: `«${arg}» не похоже на адрес сайта.` };
   }
   if (!/^https?:$/.test(u.protocol)) return { ok: false, text: 'открывать можно только адреса http и https.' };
-  const same = YOUTUBE.test(u.hostname) && (await inYoutubeTab(u.href));
-  if (!same) await shell.openExternal(u.href);
+  // Страницу поиска YouTube не открываем: сразу включаем подходящий ролик.
+  const q = !plain && require('../talk/youtube').resultsQuery(u);
+  if (q) return openVideo(q + (browser ? ' | ' + browser : ''));
+  require('../talk/youtube').remember(u.href);
+  const same = !browser && YOUTUBE.test(u.hostname) && (await inYoutubeTab(u.href));
+  if (!same) await openUrl(u.href, browser);
   return {
     ok: true,
     show: (u.hostname.replace(/^www\./, '') + (same ? ' (в той же вкладке)' : '')),
@@ -537,7 +586,7 @@ async function deleteFile(arg, confirm) {
   const dir = fs.statSync(p).isDirectory();
   const answer = await confirm(`Удалить в корзину ${dir ? 'папку' : 'файл'} «${path.basename(p)}»?`, p);
   if (!answer.yes) return declined(answer);
-  // С рабочего стола — персонаж несёт значок к корзине и бросает туда (src/desk.js).
+  // С рабочего стола — персонаж несёт значок к корзине и бросает туда (src/pc/desk.js).
   const desk = require('./desk');
   await desk.carry(p, desk.BIN, { drop: () => shell.trashItem(p) });
   if (lastFound.length) lastFound = lastFound.filter((h) => h.path !== p);
@@ -966,7 +1015,8 @@ async function theme(arg, confirm) {
 
 const COMMANDS = {
   ПРИЛОЖЕНИЕ: { run: openApp, label: 'Запускаю' },
-  САЙТ: { run: openSite, label: 'Открываю сайт' },
+  САЙТ: { run: (a) => openSite(a), label: 'Открываю сайт' },
+  ВИДЕО: { run: openVideo, label: 'Включаю видео' },
   SPOTIFY: { run: spotify, label: 'Spotify' },
   'НАЙТИ ФАЙЛ': { run: findFiles, label: 'Ищу файлы', play: 'pcFiles' },
   'ОТКРЫТЬ ФАЙЛ': { run: openFile, label: 'Открываю', play: 'pcOpen' },
@@ -984,7 +1034,7 @@ const COMMANDS = {
   'НАЙТИ КОНТАКТ': { run: (a) => require('./messenger').findContact(a), label: 'Ищу контакт' },
   НАПИСАТЬ: { run: (a, confirm) => require('./messenger').sendMessage(a, confirm), label: 'Сообщение' },
   'ПРОЧИТАТЬ ЧАТ': { run: (a) => require('./messenger').readChat(a), label: 'Читаю чат', see: true },
-  // «Хозяйничать на компьютере» (src/pcplay.js): каждая команда — только при включённом главном выключателе
+  // «Хозяйничать на компьютере» (src/pc/pcplay.js): каждая команда — только при включённом главном выключателе
   // и своём переключателе (play — имя настройки). Разрешение проверяется ещё раз при выполнении.
   ...require('./pcplay').COMMANDS,
 };
@@ -1000,17 +1050,17 @@ function kinds(settings) {
 }
 
 // ctx.confirm(question, detail) → Promise<{ yes, said }>
-async function run({ kind, arg }, ctx) {
+async function run({ kind, arg, said }, ctx) {
   const c = COMMANDS[kind];
   if (!c) return { ok: false, text: 'такого действия нет.' };
   // Переключатели могли выключить, пока модель писала ответ: смотрим настройки прямо сейчас.
-  if (require('./settings').load().pcEnabled !== true) return { ok: false, text: 'Управление компьютером выключено.' };
+  if (require('../core/settings').load().pcEnabled !== true) return { ok: false, text: 'Управление компьютером выключено.' };
   if (c.play) {
     const refusal = require('./pcplay').refusal(c.play);
     if (refusal) return { ok: false, text: refusal };
   }
   try {
-    return await c.run(arg, ctx.confirm, ctx.signal);
+    return await c.run(arg, ctx.confirm, ctx.signal, said);
   } catch (err) {
     return { ok: false, text: `не получилось: ${err?.message || err}. Скажи пользователю, что не вышло.` };
   }
@@ -1024,7 +1074,10 @@ function hint(settings) {
       'в двойных квадратных скобках и сразу остановись. Перед командой коротко скажи, что делаешь («Открываю Телеграм.»). Команды:',
     '[[ПРИЛОЖЕНИЕ: название]] — запустить программу или игру из меню «Пуск» или с рабочего стола. ' +
       'Пиши название так, как оно называется в Windows, обычно латиницей: Google Chrome, Telegram, Steam, Visual Studio Code, Блокнот, Калькулятор, Параметры;',
-    '[[САЙТ: адрес]] — открыть сайт или ссылку в браузере пользователя (youtube.com, vk.com, ссылка на видео); чтобы прочитать страницу самой, есть ОТКРЫТЬ;',
+    '[[САЙТ: адрес]] — открыть сайт или ссылку в браузере пользователя (youtube.com, vk.com, ссылка на видео); чтобы прочитать страницу самой, есть ОТКРЫТЬ. ' +
+      'Если пользователь назвал браузер, допиши его: [[САЙТ: vk.com | Brave]]. «Брейл», «Блейз», «брейня», «Брейн» рядом со словом «браузер» или «открой» — это браузер Brave;',
+    '[[ВИДЕО: что найти | браузер]] — найти на YouTube и сразу включить конкретный ролик (браузер можно не писать). ' +
+      'Пиши тему или автора: [[ВИДЕО: Юджин]], [[ВИДЕО: обзор iPhone 17]]; без темы — [[ВИДЕО: любое]]. «Другое видео», «не то», «ещё одно» — [[ВИДЕО: другое]]: включит другой ролик по тому же запросу;',
     files
       ? '[[НАЙТИ ФАЙЛ: слова из имени | тип]] — найти файлы в папках пользователя (рабочий стол, документы, загрузки, картинки, музыка, видео, OneDrive). ' +
         'Тип можно не писать, или: pdf, ворд, таблица, презентация, картинки, видео, музыка, архив, текст. Пример: [[НАЙТИ ФАЙЛ: курсовая | ворд]];'
@@ -1047,10 +1100,8 @@ function hint(settings) {
     'Если пользователь говорит про Spotify (или раньше в разговоре просил открыть Spotify, и речь о музыке), включай музыку только командой SPOTIFY, ' +
       'не ищи в интернете и не открывай сайт Spotify в браузере. «Любимые треки», «мои треки», «мою музыку», «лайкнутые» — это [[SPOTIFY: любимые]]. ' +
       'Если просят просто продолжить или поставить на паузу то, что уже играет, — МЕДИА.',
-    'Если просят включить или показать видео, мультик, музыку или клип (и это не Spotify): найди его [[ПОИСК: название youtube]] и сразу открой ' +
-      'лучшую ссылку из результатов (youtube.com/watch… или плейлист) командой [[САЙТ: ссылка]]. Страницы YouTube не читай. ' +
-      'Видео по умолчанию ищи на YouTube, если пользователь не назвал другой сайт. Если в результатах нет подходящей ссылки, ' +
-      'открой поиск: [[САЙТ: https://www.youtube.com/results?search_query=название]].',
+    'Если просят включить или показать видео, мультик, музыку или клип (и это не Spotify), сразу дай [[ВИДЕО: название или автор]], без ПОИСК: ' +
+      'приложение само найдёт и включит ролик. Не открывай главную или поиск YouTube вместо ролика. Видео ищи на YouTube, если пользователь не назвал другой сайт.',
     'Говори «открыла», «включила», «готово» только после результата команды, где сказано, что действие выполнено. ' +
       'Без команды ничего на компьютере не происходит.',
     'Выключение, сон, перезагрузку и смену темы приложение само покажет пользователю с кнопками «Да» и «Нет» и спросит; ' +

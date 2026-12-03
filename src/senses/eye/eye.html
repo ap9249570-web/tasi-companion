@@ -10,6 +10,7 @@
   async function startEye() {
     if (stream && stream.active) return;
     stopEye();
+    // 2 кадра в секунду хватает: глаза сверяют отпечаток раз в секунду (как Gemini Live), модель смотрит реже.
     stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 2 } }, audio: false });
     const track = stream.getVideoTracks()[0];
     if (!track) throw new Error('нет видео с экрана');
@@ -49,18 +50,20 @@
     latest = null;
   }
 
-  // Кадр: отпечаток 32×18 в оттенках серого и, если нужно, JPEG шириной width.
+  // Кадр: отпечаток 64×36 в оттенках серого и, если нужно, JPEG шириной width.
+  // По отпечатку видно не только «изменилось ли», но и какая часть экрана поменялась.
+  const SW = 64, SH = 36;
   async function grabEye(width, quality) {
     await startEye();
     for (let i = 0; !latest && i < 40; i++) await new Promise((r) => setTimeout(r, 100));
     if (!latest) throw new Error('экран не прислал кадр');
     const fw = latest.displayWidth || latest.width;
     const fh = latest.displayHeight || latest.height;
-    const small = new OffscreenCanvas(32, 18);
+    const small = new OffscreenCanvas(SW, SH);
     const sctx = small.getContext('2d', { willReadFrequently: true });
-    sctx.drawImage(latest, 0, 0, 32, 18);
-    const px = sctx.getImageData(0, 0, 32, 18).data;
-    const sig = new Array(32 * 18);
+    sctx.drawImage(latest, 0, 0, SW, SH);
+    const px = sctx.getImageData(0, 0, SW, SH).data;
+    const sig = new Array(SW * SH);
     for (let i = 0; i < sig.length; i++) sig[i] = (px[i * 4 + 2] + px[i * 4 + 1] * 2 + px[i * 4]) >> 2;
     let jpeg = '';
     if (width) {

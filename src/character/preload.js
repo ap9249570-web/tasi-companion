@@ -22,5 +22,6 @@ contextBridge.exposeInMainWorld('tasiChar', {
   onWindow: on('char:window'),
   onAct: on('char:act'),
   onAttention: on('char:attention'), // строгий режим: подойти к окну, пожурить, «нажать»
-  onChore: on('char:chore'), // подлететь к значку или окну и сделать дело руками (src/desk.js)
+  onChore: on('char:chore'),
+  onWant: on('char:want'), // её собственное желание (src/core/life.js): perch, sit, sulk, yawn, stretch, hobby, dance // подлететь к значку или окну и сделать дело руками (src/pc/desk.js)
 });

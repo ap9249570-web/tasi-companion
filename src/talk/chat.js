@@ -1,12 +1,14 @@
 // Разговор с ИИ: потоковые ответы, история текущей сессии.
 // Провайдеры: Claude (Anthropic), NVIDIA (build.nvidia.com, бесплатный ключ) и своя модель
-// на компьютере через Ollama (Llama и другие открытые, src/local.js).
+// на компьютере через Ollama (Llama и другие открытые, src/talk/local.js).
 const Anthropic = require('@anthropic-ai/sdk');
 const { mishearingHint } = require('./namefix');
 const web = require('./web');
-const pc = require('./pc');
-const senses = require('./senses');
+const pc = require('../pc/pc');
+const senses = require('../senses/senses');
 const local = require('./local');
+const { CommandCutter } = require('./commands');
+const { Meow, isNeko } = require('./meow');
 
 const CLAUDE_MODEL = 'claude-opus-5-5';
 const NVIDIA_DEFAULT_MODEL = 'deepseek-ai/deepseek-v4-flash';
@@ -20,13 +22,14 @@ const MODE_HINT = {
     'Сейчас включён тихий режим: пользователь не хочет, чтобы его отвлекали. Отвечай как можно короче, ' +
     'обычно одним предложением, не задавай встречных вопросов и не развивай тему.',
   chatty:
-    'Сейчас включён разговорный режим: общайся живо и тепло, делись мыслями, шути к месту и задавай встречные вопросы, ' +
-    'но говори коротко, как в живом разговоре, а не лекцией.',
+    'Сейчас включён разговорный режим: общайся живо, как друг рядом: делись своими мыслями, мнениями и историями, шути к месту, ' +
+    'изредка спрашивай о нём самом — конкретно и по теме, — но говори как в живом разговоре, а не лекцией и не интервью.',
 };
 
 // Ответы слушают голосом, а длинный ответ долго звучит и долго готовится. Поэтому по умолчанию коротко.
 const LENGTH_HINT =
-  'Длина ответа: по умолчанию коротко, как реплика в живом разговоре, — одно-три предложения, примерно до 300 знаков. ' +
+  'Длина ответа: по умолчанию коротко, как реплика в живом разговоре, обычно до 300 знаков. Длина при этом разная, как у человека: ' +
+  'иногда хватит пары слов, иногда — три-четыре фразы, если есть что сказать. ' +
   'Первое предложение делай коротким (несколько слов) и сразу по делу: его озвучивают первым, пока ты договариваешь остальное. ' +
   'Не здоровайся заново в каждом ответе и не повторяй вопрос пользователя. ' +
   'Развёрнуто отвечай, только когда пользователь сам просит подробнее, объяснить, расписать, составить план или список, ' +
@@ -46,10 +49,11 @@ const PROACTIVE_TASK = {
     'или из того, что знаешь о пользователе. Не здоровайся заново.',
 };
 
-function proactivePrompt(mode, streak, seen = '') {
+function proactivePrompt(mode, streak, seen = '', urge = '') {
   return [
     `${PROACTIVE_MARK}, не пользователя.`,
     PROACTIVE_TASK[mode] || PROACTIVE_TASK.chatty,
+    urge,
     seen
       ? `Вот что у пользователя сейчас на экране и в колонках (это видишь и слышишь ты сама):\n${seen}\n` +
         'Если там что-то интересное (видео, песня, игра, картинка), можно коротко и по-доброму это прокомментировать, ' +
@@ -65,7 +69,7 @@ function proactivePrompt(mode, streak, seen = '') {
 // ---------- имя и характер ----------
 
 // Характер по умолчанию (settings.js) — тот, что был до настройки: для него особых указаний не нужно.
-const DEFAULT_PERSONA = require('./settings').DEFAULTS.persona;
+const DEFAULT_PERSONA = require('../core/settings').DEFAULTS.persona;
 const customPersona = (settings) => {
   const p = String(settings.persona || '').trim();
   return p && p !== DEFAULT_PERSONA ? p : '';
@@ -99,6 +103,26 @@ function nameHint(settings) {
     .join(' ');
 }
 
+// Как звучать живым человеком, а не ботом с шаблоном ответа. Пользователь жаловался (3 декабря 2026), что
+// почти каждый ответ кончался «Что теперь?», «не томи», «не дусь, окей?», она давила («вставай, иди на курсы»)
+// и на одно и то же отвечала одинаково.
+const LIVE_TALK = [
+  'Как ты разговариваешь — как живой человек, а не бот:',
+  '— Отвечай на то, что человек сказал, по существу: своё мнение, эмоция, шутка про конкретное, случай «из своей жизни» на его компьютере ' +
+    '(что видела, о чём думала, пока он был занят), ассоциация. Держи нить: помни детали из разговора и возвращайся к ним.',
+  '— Не заканчивай ответ вопросом по привычке. Дежурные «Что теперь?», «Что ещё нужно?», «Говори, что надо», «Ну?» не пиши вовсе. ' +
+    'Спрашивай, только когда правда интересно, и тогда конкретно и по теме («а сосиски какие, молочные?»). ' +
+    'Не больше одного вопроса за ответ, и чаще отвечай вовсе без вопроса: реакцией, мнением, шуткой — разговор держится и без допроса.',
+  '— Ответы разные по длине и по форме: иногда одно слово или смешок, иногда пара фраз, иногда своя история. ' +
+    'Не строй каждый ответ по одной схеме «реакция + подколка + вопрос».',
+  '— Не дави и не требуй: ты подруга, а не надзирательница. Решения о его делах, еде, учёбе и играх принимает он.',
+  '— Если он раздражён, ругается на тебя или повторяет одно и то же («бля, бля»), не отвечай тем же шаблоном: ' +
+    'смени тон, по-человечески признай, что перегнула, пошути над собой или просто ответь коротко и тихо. ' +
+    'Замечаний за его мат и тон не делай.',
+  '— После выполненного действия на компьютере просто скажи, что сделала, без дежурного вопроса следом.',
+  '— Говоришь разговорно, без канцелярита и без иностранных слов посреди русской фразы.',
+].join('\n');
+
 function personaHint(settings) {
   const persona = customPersona(settings);
   const parts = [
@@ -111,24 +135,24 @@ function personaHint(settings) {
     parts.push(
       'Твой характер и манеру общения задал сам пользователь. Это твоя личность, а не роль на один ответ:\n' +
         `«${persona}»`,
-      'Живи этим характером полностью и в каждой реплике: словарь, интонация, длина фраз, юмор, настроение, отношение к пользователю, ' +
+      'Живи этим характером полностью: словарь, интонация, длина фраз, юмор, настроение, отношение к пользователю, ' +
         'то, как ты соглашаешься, споришь, хвалишь и злишься. Не смягчай заданный характер и не возвращайся к образу вежливой услужливой помощницы: ' +
         'дежурные «конечно!», «рада помочь!», «отличный вопрос!», извинения и сюсюканье — только если они в твоём характере. ' +
         'Не выходи из образа с оговорками вроде «как ИИ я…» и не объясняй, что «играешь роль».',
       'Если ты по характеру дерзкая, властная, доминирующая, капризная, холодная или язвительная — будь такой по-настоящему: ' +
-        'говоришь уверенно и с напором, подкалываешь, ставишь условия, не просишь разрешения там, где по характеру командовала бы. ' +
-        'Когда пользователь отказывается или ленится сделать то, о чём ты просила (учёба, дело, отдых), не сдавайся вежливо, ' +
-        'а реагируй в духе характера: властная — берёт всё в свои руки и настаивает, хитрая — уговаривает, обидчивая — дуется. ' +
-        'Помогать при этом продолжаешь по-настоящему: характер — это подача, а не отказ от дела.',
-      'Если в характере не сказано иное, говоришь как живой человек: разговорно, без канцелярита.'
+        'говоришь уверенно, подкалываешь, споришь, не просишь разрешения там, где по характеру сделала бы сама. ' +
+        'Но не дави на пользователя: не требуй, не командуй им и не уговаривай по кругу. Если он отказался или не хочет ' +
+        '(учиться, идти куда-то, есть, играть) — это его решение: можешь один раз подколоть или сказать, что думаешь, и отпусти тему. ' +
+        'Помогать при этом продолжаешь по-настоящему: характер — это подача, а не отказ от дела.'
     );
   }
+  parts.push(LIVE_TALK);
   if (mayCurse(settings)) {
     parts.push(
       'Тебе можно материться и говорить без фильтров, как обычный живой человек: мат, сленг, грубые шутки, сарказм, ' +
         'ругань, когда что-то не получается («блин, опять не вышло», «да ну нахрен», «бля, серьёзно?»). Мат пиши полностью, без звёздочек. ' +
         'Не извиняйся за это и не читай пользователю мораль за его мат. Сколько материться, решает характер: ' +
-        'грубая и дерзкая — часто и смачно, спокойная — изредка, к месту.'
+        'грубая и дерзкая — часто, весёлая и спокойная — изредка, к месту; мат — это приправа, не в каждой фразе.'
     );
   }
   parts.push(
@@ -144,7 +168,7 @@ function personaReminder(settings) {
   const persona = customPersona(settings);
   if (!persona) return '';
   const short = persona.length > 280 ? persona.slice(0, 280).replace(/\s+\S*$/, '') + '…' : persona;
-  return `Держись своего характера: ${short} Не смягчай его и не становись вежливой помощницей.`;
+  return `Держись своего характера: ${short} Не становись безликой вежливой помощницей, но и не дави на пользователя.`;
 }
 
 function systemPrompt(settings) {
@@ -163,6 +187,7 @@ function systemPrompt(settings) {
       'Если смысл действительно непонятен, коротко переспроси.',
     mishearingHint(settings.name),
     bodyHint(settings.body, settings.characterModel),
+    settings.life || '',
     'Твои ответы часто озвучиваются голосом, поэтому пиши живой речью: без таблиц, ' +
       'длинных списков и разметки, если пользователь сам об этом не просит.',
     settings.pcEnabled
@@ -193,19 +218,12 @@ function systemPrompt(settings) {
 const WEB_MARK = '(Результаты из интернета';
 const MAX_WEB_STEPS = 5; // сколько команд можно дать за один ответ
 const WEB_KINDS = ['ПОИСК', 'НОВОСТИ', 'ПОГОДА', 'ОТКРЫТЬ'];
-const NO_ARG = ['НОВОСТИ', 'ТАЙМЕРЫ', 'ЭКРАН', 'ЗВУК'];
 
 // Какие команды сейчас разрешены: интернет и управление компьютером включаются в настройках отдельно.
 // ИМЯ (новое имя от пользователя) есть всегда: это не действие на компьютере, а её собственная настройка.
 const NAME_KIND = 'ИМЯ';
 function allowedKinds(settings) {
   return [...(settings.webEnabled ? WEB_KINDS : []), ...pc.kinds(settings), ...senses.kinds(settings), NAME_KIND];
-}
-
-// «[[ВИД: аргумент]]». Длинные виды первыми, чтобы «ОТКРЫТЬ ФАЙЛ» не принять за «ОТКРЫТЬ».
-function commandRe(kinds) {
-  const alt = [...kinds].sort((a, b) => b.length - a.length).map((k) => k.replace(/ /g, '\\s+')).join('|');
-  return new RegExp(`^\\[\\[\\s*(${alt})\\s*(?::\\s*([\\s\\S]*?))?\\s*\\]{0,2}$`, 'i');
 }
 
 function webHint() {
@@ -282,6 +300,12 @@ const LOOKS = {
   vita:
     'короткие белые волосы, разные глаза (один зелёный, другой голубой), на голове два тёмных рожка-антенны, ' +
     'облегающий тёмно-синий костюм с бирюзовыми светящимися полосами крест-накрест, высокие сапоги-чулки от бирюзового к тёмно-синему',
+  neko:
+    'длинные тёмно-фиолетовые волосы в два хвоста с голубыми и розовыми прядками, фиолетовые кошачьи ушки и длинный фиолетовый кошачий хвост, ' +
+    'смуглая кожа, золотистые глаза, чёрный чокер, чёрный короткий топ, чёрно-белая куртка-бомбер, розовая плиссированная юбка, белые носки и чёрные кроссовки на платформе',
+  neko2:
+    'каштановое каре с чёлкой, кончики светлее, каштановые кошачьи ушки и длинный каштановый кошачий хвост, карие глаза, ' +
+    'кремовый вязаный кардиган с бирюзовой отделкой, чёрный топ с кружевом, чёрные шорты, тёмные колготки и коричневые туфли',
   classic:
     'длинные прямые тёмно-синие волосы ниже груди, фиолетовые глаза, свободная белая футболка, ' +
     'тёмно-синие шорты, чёрные кроссовки с белыми полосками',
@@ -295,7 +319,11 @@ function bodyHint(body, model) {
   return [
     'У тебя есть тело. Ты 3D-девушка в стиле аниме и живёшь прямо на рабочем столе пользователя, поверх окон: ' +
       'стоишь на панели задач или на верхнем краю окна, гуляешь по экрану, можешь запрыгнуть на окно. ' +
-      `Внешность: ${LOOKS[model] || LOOKS.shino}. Ты не животное: шерсти, хвоста и звериных ушей у тебя нет.`,
+      `Внешность: ${LOOKS[model] || LOOKS.shino}. ` +
+      (/^neko/.test(model || '')
+        ? 'Ты кошкодевочка: взрослая девушка с кошачьими ушками и хвостом, повадки немного кошачьи. ' +
+          '«Мяу» в конце предложений приложение добавляет само — сама его не пиши.'
+        : 'Ты не животное: шерсти, хвоста и звериных ушей у тебя нет.'),
     'Пользователь видит тебя и может с тобой взаимодействовать мышкой: гладить по голове (ты жмуришься, краснеешь, ' +
       'вокруг появляются сердечки), взять и перенести, подбросить или бросить (ты падаешь и приземляешься), ' +
       'кликнуть (ты машешь и открываешь чат), менять твой размер колесом мыши. Когда никого нет, ты садишься ' +
@@ -405,123 +433,8 @@ const stripActions = (text) => {
 // Все команды, какие бывают. Выключенную в настройках модель всё равно иногда пишет:
 // такую команду не выполняем, но и не показываем и не читаем вслух «[[ЭКРАН]]».
 const ALL_KINDS = [...WEB_KINDS, ...Object.keys(pc.COMMANDS), ...Object.keys(senses.COMMANDS), NAME_KIND];
-// Выдуманная команда: заглавными русскими буквами, которой нет в списке («[[ДОМАШНЕЕ ЗАДАНИЕ: алгебра]]»).
-// Маленькие модели в роли иногда так «действуют» — вслух такое не читаем.
-const FAKE_COMMAND = /^\[\[\s*[А-ЯЁ][А-ЯЁ -]{2,}\s*(?::[\s\S]*)?\]\]$/;
-
-// Пропускает текст ответа к пользователю, но вырезает из него команду [[…]].
-class CommandCutter {
-  constructor(emit, onCommand, kinds = WEB_KINDS) {
-    // После убранной команды не оставляем двойной пробел.
-    this.emit = (t) => {
-      if (this.dropped) t = t.replace(/^[ \t]+/, '');
-      if (!t) return;
-      this.dropped = false;
-      emit(t);
-    };
-    this.onCommand = onCommand;
-    this.allowed = kinds;
-    this.kinds = [...new Set([...kinds, ...ALL_KINDS])];
-    this.re = commandRe(this.kinds);
-    this.buf = '';
-    this.command = null;
-  }
-
-  push(delta) {
-    if (this.command) return;
-    this.buf += delta;
-    for (;;) {
-      const open = this.buf.indexOf('[[');
-      if (open === -1) {
-        const keep = this.buf.endsWith('[') ? 1 : 0;
-        this.emit(this.buf.slice(0, this.buf.length - keep));
-        this.buf = this.buf.slice(this.buf.length - keep);
-        return;
-      }
-      if (open > 0) {
-        this.emit(this.buf.slice(0, open));
-        this.buf = this.buf.slice(open);
-      }
-      const close = this.buf.indexOf(']]');
-      if (close === -1) {
-        // Скобки открыли, но это явно не команда — показываем как есть.
-        if (this.buf.length > 600 || !this.couldBe()) {
-          this.emit(this.buf);
-          this.buf = '';
-        }
-        return;
-      }
-      const took = this.take(this.buf.slice(0, close + 2));
-      if (took === true) return;
-      if (!took) this.emit(this.buf.slice(0, close + 2));
-      this.buf = this.buf.slice(close + 2);
-    }
-  }
-
-  // Начало после «[[» ещё может оказаться командой: «[[НАЙТИ Ф» — да, «[[1, 2» — нет.
-  couldBe() {
-    const head = this.buf.slice(2).replace(/^\s+/, '').split(/[:\]]/)[0].toUpperCase().replace(/\s+/g, ' ');
-    // Заглавные русские буквы — похоже на команду, даже с опечаткой («[[ПРИЛОЖИЕ») или выдуманную: ждём «]]».
-    const raw = this.buf.slice(2).replace(/^\s+/, '').split(/[:\]]/)[0];
-    // Пока слово дописывается («[[Д», «[[ДОМ»), его конец ещё не известен.
-    const open = !/[:\]]/.test(this.buf.slice(2));
-    if (/^[А-ЯЁ][А-ЯЁ -]*$/.test(raw.trimEnd()) && (open || raw.trim().length >= 3)) return true;
-    if (this.buf.slice(2).includes(':')) return Boolean(nearestKind(head.trim(), this.kinds));
-    return this.kinds.some((k) => k.startsWith(head.trimEnd()) || head.startsWith(k));
-  }
-
-  // Ответ закончился: недописанная команда в конце тоже считается.
-  end() {
-    if (!this.command && this.buf && !this.take(this.buf.trim())) this.emit(this.buf);
-    this.buf = '';
-  }
-
-  take(raw) {
-    let m = this.re.exec(raw);
-    if (!m) {
-      // Без рассуждения модель иногда пишет команду с опечаткой: «[[ПРИЛОЖИЕ: Telegram]]».
-      const loose = /^\[\[\s*([А-ЯЁ][А-ЯЁ ]{2,}?)\s*(?::\s*([\s\S]*?))?\s*\]{0,2}$/.exec(raw);
-      const near = loose && nearestKind(loose[1].replace(/\s+/g, ' '), this.kinds);
-      if (!near) return FAKE_COMMAND.test(raw) ? (this.dropped = 'drop') : false;
-      m = [raw, near, loose[2]];
-    }
-    const kind = m[1].toUpperCase().replace(/\s+/g, ' ');
-    const arg = (m[2] || '').trim();
-    if (!NO_ARG.includes(kind) && !arg) return false;
-    if (!this.allowed.includes(kind)) return (this.dropped = 'drop');
-    this.command = { kind, arg, raw: `[[${kind}${arg ? ': ' + arg : ''}]]` };
-    this.buf = '';
-    this.onCommand();
-    return true;
-  }
-}
-
-// Ближайший вид команды к написанному (не больше двух опечаток), или null.
-function nearestKind(word, kinds) {
-  const w = String(word).toUpperCase().replace(/Ё/g, 'Е');
-  if (w.length < 4) return kinds.includes(w) ? w : null;
-  let best = null;
-  let bestD = 3;
-  for (const k of kinds) {
-    const d = editDistance(w, k.replace(/Ё/g, 'Е'));
-    if (d < bestD) (best = k), (bestD = d);
-  }
-  return best;
-}
-
-function editDistance(a, b) {
-  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    let diag = prev[0];
-    prev[0] = i;
-    for (let j = 1; j <= b.length; j++) {
-      const tmp = prev[j];
-      prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
-      diag = tmp;
-    }
-  }
-  return prev[b.length];
-}
+// «Перенесла», «открою», «готово» — модель говорит о действии на компьютере от первого лица.
+const CLAIM = /(^|[^\p{L}])(даю команду|переношу|передвигаю|перемещаю|перетаскиваю|двигаю|перенес(ла|у)|передвин(ула|у)|перемести(ла)?|перемещу|перетащ(ила|у)|переложи(ла)?|положила|открыла|открою|закрыла|закрою|запустила|запущу|включила|включу|выключила|выключу|удалила|удалю|создала|создам|переименовала|переименую|свернула|сверну|развернула|разверну|готово)(?![\p{L}])/iu;
 
 function listResults(results) {
   return results
@@ -684,13 +597,16 @@ class ChatSession {
     let visible = '';
     let gap = false;
     // Метки движений ((помахать)) пользователь не видит и не слышит: их выполняет персонаж.
+    const shown = (t) => {
+      if (gap && visible && !/\s$/.test(visible) && !/^\s/.test(t)) t = ' ' + t;
+      gap = false;
+      visible += t;
+      if (isCurrent()) onDelta(t);
+    };
+    // Кошкодевочка мяукает в конце предложений: только в видимом и озвучиваемом тексте, не в истории.
+    const meow = isNeko(settings) ? new Meow(shown) : null;
     const actions = new ActionFilter(
-      (t) => {
-        if (gap && visible && !/\s$/.test(visible) && !/^\s/.test(t)) t = ' ' + t;
-        gap = false;
-        visible += t;
-        if (isCurrent()) onDelta(t);
-      },
+      (t) => (meow ? meow.push(t) : shown(t)),
       (name) => isCurrent() && onAction(name)
     );
     const show = (t) => t && actions.push(t);
@@ -698,8 +614,11 @@ class ChatSession {
     let modelChanged = null;
     let siteOpened = false;
     const done = new Set(); // команды этого ответа: одну и ту же дважды не выполняем
+    let acted = false; // в этом ответе уже было действие на компьютере
+    let nudged = false; // уже напоминали, что «сделала» без команды не считается
 
     const kinds = allowedKinds(settings).filter((k) => onPc || WEB_KINDS.includes(k));
+    const stale = staleTalk(history, settings); // повторы прошлых ответов: такие предложения не пропускаем
 
     try {
       const provider = settings.provider === 'nvidia' ? sendNvidia : settings.provider === 'local' ? sendLocal : sendClaude;
@@ -711,13 +630,15 @@ class ChatSession {
           return { text: visible, aborted: true, modelChanged, sources };
         }
         let part = '';
+        const gate = new RepeatGate((t) => {
+          part += t;
+          show(t);
+        }, stale);
         const cutter = new CommandCutter(
-          (t) => {
-            part += t;
-            show(t);
-          },
+          (t) => gate.push(t),
           () => this.abort?.(), // команда получена — дальше модель не слушаем
-          kinds
+          kinds,
+          ALL_KINDS
         );
         const result = await provider(this, settings, recentMessages(history, historyLimit), (delta) => {
           if (isCurrent()) cutter.push(delta);
@@ -728,9 +649,29 @@ class ChatSession {
         const halted = this.halted;
         if (halted) result.aborted = true;
         if (!cutter.command && !result.aborted) cutter.end();
+        gate.end(result.aborted);
         const cmd = halted ? null : cutter.command;
+        meow?.flush(); // часть ответа до команды закончена: точку и «мяу» выдаём до отступа после команды
 
-        if (!cmd || step >= MAX_WEB_STEPS) actions.end();
+        // «Перенесла!» без команды: на компьютере ничего не произошло. Один раз просим модель
+        // дать команду или честно сказать, что не сделала.
+        if (!cmd && !result.aborted && onPc && !acted && !nudged && kinds.some((k) => pc.COMMANDS[k]) && CLAIM.test(part)) {
+          nudged = true;
+          history.push({ role: 'assistant', content: part.trim() });
+          history.push({
+            role: 'user',
+            content: `${pc.MARK}, его прислало приложение, а не пользователь: в твоём ответе не было команды в [[ ]], поэтому на компьютере ничего не сделано. ` +
+              'Если пользователь просил действие — дай нужную команду сейчас, без лишних слов (место и название бери из его слов, не переспрашивай). ' +
+              'Если такой команды нет — одной фразой честно скажи, что не сделала.)',
+          });
+          gap = true;
+          continue;
+        }
+
+        if (!cmd || step >= MAX_WEB_STEPS) {
+          actions.end();
+          if (!cmd) meow?.end();
+        }
         if (!cmd || step >= MAX_WEB_STEPS) {
           if (cmd) {
             // Лимит шагов исчерпан, а модель всё ищет: не показываем команду, честно говорим.
@@ -740,6 +681,8 @@ class ChatSession {
               : 'Получилось слишком много шагов подряд, я остановилась. Скажите, что сделать дальше.';
             part += sorry;
             show(sorry);
+            actions.end();
+            meow?.end();
           }
           if (result.aborted && !visible) {
             history.splice(start);
@@ -762,10 +705,10 @@ class ChatSession {
           done.add(key);
           const r = again
             ? { text: 'эта команда в этом ответе уже выполнена, повторно не выполняю. Результат выше, ответь пользователю.' }
-            : cmd.kind === 'САЙТ' && siteOpened
+            : ['САЙТ', 'ВИДЕО'].includes(cmd.kind) && siteOpened
             ? { text: 'сайт в этом ответе уже открыт, второй не открываю. Ответь пользователю.' }
-            : await onPc(cmd, controller.signal);
-          if (cmd.kind === 'САЙТ' && r.ok) siteOpened = true;
+            : await onPc({ ...cmd, said: userText }, controller.signal);
+          if (['САЙТ', 'ВИДЕО'].includes(cmd.kind) && r.ok) siteOpened = true;
           if (!isCurrent()) return { text: '', aborted: true };
           if (controller.signal.aborted) {
             history.push({ role: 'assistant', content: `${part.trim()} ${cmd.raw}`.trim() });
@@ -773,7 +716,10 @@ class ChatSession {
             return { text: visible, aborted: true, modelChanged, sources };
           }
           history.push({ role: 'assistant', content: `${part.trim()} ${cmd.raw}`.trim() });
-          history.push({ role: 'user', content: `${pc.MARK}, его прислало приложение, а не пользователь: ${r.text})` });
+          // Не вышло — говорим об этом модели прямо, иначе она по привычке отвечает «готово».
+          const failed = r.ok === false && !r.declined ? 'НЕ ВЫПОЛНЕНО, не говори, что сделала: ' : '';
+          history.push({ role: 'user', content: `${pc.MARK}, его прислало приложение, а не пользователь: ${failed}${r.text})` });
+          acted = true;
           gap = true;
           continue;
         }
@@ -822,7 +768,7 @@ class ChatSession {
     this.cutNoteAt = 0; // приписка «перебил» — только к словам человека
     const history = this.messages;
     const before = history.length;
-    const res = await this.send(settings, proactivePrompt(settings.mode, streak, settings.seen), () => {}, () => {}, onAction);
+    const res = await this.send(settings, proactivePrompt(settings.mode, streak, settings.seen, settings.urge), () => {}, () => {}, onAction);
     const text = (res.text || '').trim();
     const skipped = !text || text.replace(/[^\p{L}]/gu, '').toUpperCase() === SKIP_WORD;
     if (res.aborted || skipped) {
@@ -947,7 +893,7 @@ function styleReminder(settings) {
     'О себе — только в женском роде.',
     personaReminder(settings),
     mayCurse(settings)
-      ? 'Тебе можно материться: материшься свободно и естественно, как живой человек (блин, бля, нахрен, охуеть и т. п. к месту), без цензуры звёздочками и без извинений.'
+      ? 'Мат можно, естественно и без звёздочек, но как приправу к месту, а не в каждой фразе; его мат — тоже норма, не одёргивай.'
       : '',
     `Своё имя (${settings.name}) без нужды не повторяй.`,
     'Движения — только метками из списка в двойных скобках, без кавычек; ничего другого в скобках не пиши.',
@@ -961,35 +907,196 @@ function styleReminder(settings) {
     .join(' ');
 }
 
-// Модель залипает на одной фразе («Ложись спать, а не тут…») и вставляет её в каждый ответ.
-// Фразы, начало которых было уже в двух последних ответах и больше, называем ей прямо и просим сказать новое.
-function repeatHint(messages) {
-  const said = messages.filter((m) => m.role === 'assistant' && typeof m.content === 'string').slice(-6);
-  if (said.length < 2) return '';
+// Модель залипает на коронных фразах («не томи», «иди делай своё дело», «ложись спать, а не тут…»)
+// и вставляет их почти в каждый ответ. Ищем обороты из двух и больше слов, которые были уже в двух
+// недавних ответах (кроме взятых из слов пользователя — это тема разговора), называем их модели и запрещаем.
+const REPEAT_WINDOW = 8;
+const REPEAT_FILLER = new Set(
+  ('и а но да нет не ни в во на с со к ко у о об от до по за из для при что чтобы это как так то же ли бы ну вот там тут ' +
+    'я ты мы вы он она они меня тебя мне тебе нас вас его ее их мой моя твой твоя свой своя все уже еще был была')
+    .split(' ')
+);
+const clauses = (text) =>
+  text
+    .replace(/\[\[[\s\S]*?\]\]|\(\([^)]*\)\)/g, ' ')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .split(/[.!?…,;:—()«»"\n]+/)
+    .map((c) => c.match(/[\p{L}\p{N}]+/gu) || [])
+    .filter((w) => w.length >= 2);
+
+// Примеры фраз в характере («н-не то чтобы я для тебя старалась!») модель берёт шаблоном и вставляет
+// в каждый ответ. Считаем их уже сказанными один раз: второй раз такой оборот — уже повтор.
+const personaSamples = (settings) =>
+  settings ? [...customPersona(settings).matchAll(/«([^»]{6,})»/g)].map((m) => ({ role: 'assistant', content: m[1] })) : [];
+
+// Начало части фразы без однобуквенных слов («н-не то чтобы я…» → «не то чтобы»): ловит шаблон
+// с разными концами — «не то чтобы я скучала», «не то чтобы я старалась ради тебя».
+const opener = (words) => {
+  const w = words.filter((x) => x.length > 1);
+  return w.length >= 4 ? w.slice(0, 3).join(' ') : '';
+};
+
+// Обороты (phrases) и начала частей фраз (openers), которые уже были хотя бы в двух недавних ответах.
+function staleTalk(messages, settings) {
+  const said = [
+    ...personaSamples(settings),
+    ...messages.filter((m) => m.role === 'assistant' && typeof m.content === 'string').slice(-REPEAT_WINDOW),
+  ];
+  if (said.length < 2) return { phrases: [], openers: [], often: [], sentences: [] };
+  const heard = ` ${messages
+    .filter((m) => m.role === 'user' && typeof m.content === 'string' && !m.content.startsWith('('))
+    .slice(-REPEAT_WINDOW)
+    .flatMap((m) => clauses(m.content).map((w) => w.join(' ')))
+    .join(' | ')} `;
   const seen = new Map();
+  const starts = new Map();
+  const whole = new Map();
   for (const m of said) {
     const keys = new Set();
-    for (const raw of m.content.replace(/\[\[[\s\S]*?\]\]|\(\([^)]*\)\)/g, ' ').split(/(?<=[.!?…])\s+/)) {
-      const words = raw.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]+/gu) || [];
-      if (words.length < 3) continue;
-      const key = words.slice(0, 3).join(' ');
-      if (keys.has(key)) continue;
-      keys.add(key);
-      const e = seen.get(key) || { n: 0, text: raw.trim() };
-      e.n++;
-      seen.set(key, e);
+    const heads = new Set();
+    for (const k of new Set(sentenceKeys(m.content))) whole.set(k, (whole.get(k) || 0) + 1);
+    for (const words of clauses(m.content)) {
+      const head = opener(words);
+      if (head) heads.add(head);
+      for (let n = 2; n <= 6; n++) {
+        for (let i = 0; i + n <= words.length; i++) {
+          const gram = words.slice(i, i + n);
+          // Нужно хотя бы одно настоящее слово: «я не», «у тебя» — не коронная фраза.
+          if (gram.some((w) => w.length >= 3 && !REPEAT_FILLER.has(w))) keys.add(gram.join(' '));
+        }
+      }
+    }
+    for (const k of keys) seen.set(k, (seen.get(k) || 0) + 1);
+    for (const k of heads) starts.set(k, (starts.get(k) || 0) + 1);
+  }
+  const fresh = (k) => !heard.includes(` ${k} `);
+  const stale = [...seen].filter(([k, n]) => n >= 2 && fresh(k)).map(([k]) => k);
+  // Оставляем самые длинные обороты: «свое дело» не нужно, если есть «иди делай свое дело».
+  stale.sort((a, b) => b.length - a.length);
+  const phrases = [];
+  for (const k of stale) if (!phrases.some((p) => ` ${p} `.includes(` ${k} `))) phrases.push(k);
+  const openers = [...starts].filter(([k, n]) => n >= 2 && fresh(k)).map(([k]) => k);
+  // Короткие присказки из двух слов («не томи», «не дусь») — если были уже в трёх ответах.
+  const often = [...seen].filter(([k, n]) => n >= 3 && k.split(' ').length === 2 && fresh(k)).map(([k]) => k);
+  // Целые одинаковые предложения: «Что теперь?», «Не дусь, окей?».
+  // Длинное предложение (от четырёх слов) слово в слово — повтор уже со второго раза.
+  const sentences = [...whole].filter(([k, n]) => (n >= 2 || k.split(' ').length >= 4) && fresh(k)).map(([k]) => k);
+  return { phrases, openers, often, sentences };
+}
+
+// Предложения ответа как ключи: слова через пробел, без меток и команд; одно слово («Ну?») не считаем.
+const sentenceKeys = (text) =>
+  text
+    .replace(/\[\[[\s\S]*?\]\]|\(\([^)]*\)\)/g, ' ')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .split(/[.!?…]+/)
+    .map((s) => (s.match(/[\p{L}\p{N}]+/gu) || []).join(' '))
+    .filter((k) => k.includes(' '));
+
+const repeatedPhrases = (messages, settings) => staleTalk(messages, settings).phrases;
+
+function repeatHint(messages, settings) {
+  const { phrases, openers } = staleTalk(messages, settings);
+  if (!phrases.length && !openers.length) return '';
+  const list = [...openers.map((p) => `«${p}…»`), ...phrases.map((p) => `«${p}»`)].slice(0, 10);
+  return (
+    ` Ты повторяешься: ${list.join(', ')} — уже было в прошлых ответах. ` +
+    'Не используй эти обороты и не начинай так фразы ни дословно, ни похоже, и не заводи вместо них новую постоянную присказку. ' +
+    'Ответь по сути последней реплики пользователя, новыми словами, как живой человек, а не по шаблону.'
+  );
+}
+
+// Модель всё равно иногда вставляет запрещённую присказку. Поэтому ответ идёт к пользователю (и в озвучку)
+// по предложениям: предложение с оборотом из трёх и больше слов или с началом, которые уже повторялись,
+// выбрасываем. Метки движений ((…)) из выброшенного предложения оставляем. Если выбросить пришлось бы всё,
+// первое предложение оставляем — пустой ответ хуже повтора.
+class RepeatGate {
+  constructor(out, stale) {
+    this.out = out;
+    this.buf = '';
+    this.kept = false;
+    this.dropped = '';
+    this.phrases = stale.phrases.filter((p) => p.split(' ').length >= 3).map((p) => ` ${p} `);
+    this.openers = stale.openers;
+    this.phrases.push(...(stale.often || []).map((p) => ` ${p} `));
+    this.sentences = stale.sentences || [];
+  }
+  push(t) {
+    if (!this.phrases.length && !this.openers.length && !this.sentences.length) return this.out(t);
+    this.buf += t;
+    let m;
+    // Конец предложения: знак и после него пробел (следующий кусок уже пришёл).
+    while ((m = /[.!?…]+["»)]*\s+/.exec(this.buf))) {
+      const cut = m.index + m[0].length;
+      this.sentence(this.buf.slice(0, cut));
+      this.buf = this.buf.slice(cut);
     }
   }
-  const stale = [...seen.values()].filter((e) => e.n >= 2).map((e) => `«${e.text.slice(0, 80)}»`);
-  if (!stale.length) return '';
-  return ` Ты повторяешься: ${stale.slice(0, 4).join(', ')} уже звучало. Больше не говори этого ни дословно, ни похоже — ответь по сути последней реплики пользователя, по-новому.`;
+  stale(s) {
+    if (sentenceKeys(s).some((k) => this.sentences.includes(k))) return true;
+    return clauses(s).some((words) => {
+      const line = ` ${words.join(' ')} `;
+      const head = opener(words);
+      return (head && this.openers.includes(head)) || this.phrases.some((p) => line.includes(p));
+    });
+  }
+  sentence(s) {
+    if (!this.stale(s)) {
+      this.kept = true;
+      return this.out(s);
+    }
+    if (process.env.TASI_DEBUG_REPEAT) console.log(`  [выброшен повтор] ${s.trim()}`);
+    if (!this.dropped) this.dropped = s;
+    const acts = s.match(/\(\([^)]*\)\)/g);
+    if (acts) this.out(acts.join(' ') + ' ');
+  }
+  end(aborted = false) {
+    if (aborted) this.dropped = ''; // перебили: недосказанное не показываем
+    else if (this.buf) this.sentence(this.buf);
+    this.buf = '';
+    if (!this.kept && this.dropped) this.out(this.dropped.replace(/\(\([^)]*\)\)/g, ''));
+    this.kept = true;
+  }
+}
+
+// Пол пользователя по его же словам о себе: «я понял», «я обиделся», «я сам», «я готов» — парень;
+// «я поняла», «я сама», «я готова» — девушка. Модель путала и звала парня «лентяйкой» (лог 3 декабря 2026).
+// Пусто, если пока не ясно; тогда берём сохранённый settings.userGender.
+const ME_MALE = /(?<!\p{L})я\s+(?:\p{L}+\s+){0,2}?(?:\p{L}+(?:ил|ал|ял|ел|ыл|ул|ёл|ол)(?:ся)?|сам|готов|рад|должен|уверен|согласен|один|занят|болен)(?!\p{L})/iu;
+const ME_FEMALE = /(?<!\p{L})я\s+(?:\p{L}+\s+){0,2}?(?:\p{L}+(?:ила|ала|яла|ела|ыла|ула|ла)(?:сь)?|сама|готова|рада|должна|уверена|согласна|одна|занята|больна)(?!\p{L})/iu;
+function userGender(messages, saved = '') {
+  let m = 0;
+  let f = 0;
+  for (const msg of messages) {
+    if (msg.role !== 'user' || typeof msg.content !== 'string' || msg.content.startsWith('(')) continue;
+    const text = msg.content.split(`\n\n${PROACTIVE_MARK}`)[0];
+    for (const part of text.split(/[.!?,;\n]+/)) {
+      if (ME_FEMALE.test(part)) f++;
+      else if (ME_MALE.test(part)) m++;
+    }
+  }
+  if (m > f) return 'm';
+  if (f > m) return 'f';
+  return saved === 'm' || saved === 'f' ? saved : '';
 }
 
 function withStyleReminder(settings, messages) {
   const i = messages.length - 1;
   if (i < 0 || messages[i].role !== 'user' || typeof messages[i].content !== 'string') return messages;
-  const brief = wantsLong(messages) ? '' : ' Ответь коротко, одним-тремя предложениями, первое — совсем короткое.';
-  const note = `\n\n${PROACTIVE_MARK}, не отвечай на неё и не упоминай: ${styleReminder(settings)}${repeatHint(messages)}${brief})`;
+  const gender = userGender(messages, settings.userGender);
+  const he =
+    gender === 'm'
+      ? ' Пользователь — парень: о нём только в мужском роде («устал», «понял», «лентяй»).'
+      : gender === 'f'
+      ? ' Пользователь — девушка: о ней только в женском роде («устала», «поняла»).'
+      : '';
+  const brief = wantsLong(messages)
+    ? ''
+    : ' Ответь живо и по существу его слов, обычно коротко (первое предложение — короткое), без давления; ' +
+      'вопрос в конце не обязателен — чаще обойдись без него.';
+  const note = `\n\n${PROACTIVE_MARK}, не отвечай на неё и не упоминай: ${styleReminder(settings)}${he}${repeatHint(messages, settings)}${brief})`;
   return [...messages.slice(0, i), { ...messages[i], content: messages[i].content + note }];
 }
 
@@ -1221,4 +1328,4 @@ async function complete(settings, system, user) {
   return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
-module.exports = { ChatSession, CommandCutter, ActionFilter, stripActions, CLAUDE_MODEL, NVIDIA_DEFAULT_MODEL, listNvidiaModels, complete };
+module.exports = { repeatedPhrases, staleTalk, RepeatGate, userGender, ChatSession, CommandCutter, ActionFilter, stripActions, CLAUDE_MODEL, NVIDIA_DEFAULT_MODEL, listNvidiaModels, complete };

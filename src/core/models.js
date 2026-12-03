@@ -3,7 +3,7 @@ const path = require('path');
 const { app } = require('electron');
 
 function modelsDir() {
-  return app.isPackaged ? path.join(process.resourcesPath, 'models') : path.join(__dirname, '..', 'models');
+  return app.isPackaged ? path.join(process.resourcesPath, 'models') : path.join(__dirname, '..', '..', 'models');
 }
 
 module.exports = { modelsDir };

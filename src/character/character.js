@@ -115,7 +115,7 @@ for (const side of ['left', 'right']) {
   for (const j of ['Metacarpal', 'Proximal', 'Distal']) EXTRA_BONES.push(`${side}Thumb${j}`);
 }
 // Внешности на выбор (настройка characterModel). Файлы VRM лежат рядом, условия — в MODEL-LICENSE.md.
-const MODELS = { shino: 'models/shino.vrm', vita: 'models/vita.vrm', classic: 'tasi.vrm' };
+const MODELS = { shino: 'models/shino.vrm', vita: 'models/vita.vrm', neko: 'models/neko.vrm', neko2: 'models/neko2.vrm', classic: 'tasi.vrm' };
 let surprisedName = 'surprised';
 let modelName = '';
 let v0 = false; // модель VRM 0.x: оси костей зеркальны по X и Z относительно записей
@@ -238,7 +238,150 @@ async function loadModel() {
   addBlush();
   frame();
   tuneSprings();
+  if (TAILS[cfg.model]) {
+    addTail(TAILS[cfg.model]);
+    addEars(TAILS[cfg.model]);
+  }
   resetSprings = true;
+}
+
+// ---------- хвост ----------
+// В моделях из VRoid Studio хвоста нет, поэтому кошкодевочке его дорисовываем: цепочка костей от таза,
+// трубка, натянутая на них, и пружины VRM на каждой кости — хвост качается при ходьбе и переносе, как волосы,
+// и не проходит сквозь ноги (коллайдеры тела те же, что у волос).
+const TAILS = {
+  neko: { color: 0x3d3360, length: 0.6, root: 0.03 }, // под тёмно-фиолетовые волосы образца B
+  neko2: { color: 0x4a3129, length: 0.6, root: 0.03 }, // под каштановые волосы образца A
+};
+// Кошачьи ушки на макушке: снаружи цвета волос, внутри розовые. Едут вместе с головой.
+function addEars(t) {
+  const head = vrm.humanoid.getRawBoneNode('head');
+  if (!head) return;
+  const k = hipsHeight / 0.85;
+  const e = t.ears || {};
+  vrm.scene.updateMatrixWorld(true);
+  const outer = new T.MeshToonMaterial({ color: e.color ?? t.color });
+  const inner = new T.MeshToonMaterial({ color: e.inner ?? 0xf2a7b8 });
+  for (const s of [-1, 1]) {
+    const ear = new T.Group();
+    const shell = new T.Mesh(new T.ConeGeometry(0.05 * k, 0.1 * k, 4, 1), outer);
+    shell.scale.set(1, 1, 0.45); // плоское, как у кошки
+    shell.rotation.y = Math.PI / 4; // ребром вперёд
+    const lining = new T.Mesh(new T.ConeGeometry(0.036 * k, 0.076 * k, 4, 1), inner);
+    lining.scale.set(1, 1, 0.3);
+    lining.rotation.y = Math.PI / 4;
+    lining.position.set(0, -0.006 * k, 0.012 * k);
+    ear.add(shell, lining);
+    // Мир: модель смотрит на +Z. Ушки по бокам макушки, чуть назад и наклонены наружу.
+    ear.position.set(s * (e.x ?? 0.062) * k, modelTop - (e.drop ?? 0.025) * k, (e.z ?? -0.005) * k);
+    ear.rotation.set(-0.12, 0, -s * 0.38);
+    for (const m of [shell, lining]) m.frustumCulled = false;
+    scene.add(ear);
+    ear.updateMatrixWorld(true);
+    head.attach(ear);
+  }
+}
+
+const TAIL_BONES = 9;
+const TAIL_SIDES = 10;
+const TAIL_RINGS = 6; // колец трубки на одну кость
+
+function addTail(t) {
+  const sm = vrm.springBoneManager;
+  const hips = vrm.humanoid.getRawBoneNode('hips');
+  if (!sm || !hips) return;
+  const k = hipsHeight / 0.85; // под рост модели
+  const len = t.length * k;
+  vrm.scene.updateMatrixWorld(true);
+  // Форма в покое (в мире: модель смотрит на +Z): от поясницы назад и вниз, к кончику плавно загибается вверх.
+  const base = hips.getWorldPosition(new T.Vector3()).add(new T.Vector3(0, -0.04 * k, -0.09 * k));
+  const pts = [base.clone()];
+  for (let i = 1; i <= TAIL_BONES; i++) {
+    const a = (-75 + 185 * (i / TAIL_BONES) ** 1.4) * (Math.PI / 180); // угол к горизонтали
+    pts.push(pts[i - 1].clone().add(new T.Vector3(0, Math.sin(a), -Math.cos(a)).multiplyScalar(len / TAIL_BONES)));
+  }
+  // Кости: каждая — дочерняя предыдущей, повёрнутых осей нет (attach сохраняет положение в мире).
+  const chain = [];
+  let parent = hips;
+  for (const p of pts) {
+    const b = new T.Bone();
+    b.name = `Tail_${chain.length}`;
+    scene.add(b);
+    b.position.copy(p);
+    b.updateMatrixWorld(true);
+    parent.attach(b);
+    parent.updateMatrixWorld(true);
+    chain.push(b);
+    parent = b;
+  }
+  // Трубка в системе модели; каждое кольцо привязано к двум соседним костям.
+  const toLocal = new T.Matrix4().copy(vrm.scene.matrixWorld).invert();
+  const pos = [];
+  const nrm = [];
+  const idx = [];
+  const wIdx = [];
+  const wGt = [];
+  const rings = TAIL_BONES * TAIL_RINGS;
+  const up = new T.Vector3(0, 1, 0);
+  const dir = new T.Vector3();
+  const side = new T.Vector3();
+  const ring = new T.Vector3();
+  for (let r = 0; r <= rings; r++) {
+    const s = r / TAIL_RINGS; // в костях от основания
+    const i = Math.min(Math.floor(s), TAIL_BONES - 1);
+    const f = s - i;
+    const c = new T.Vector3().lerpVectors(pts[i], pts[i + 1], f);
+    dir.subVectors(pts[i + 1], pts[i]).normalize();
+    side.crossVectors(dir, up).normalize();
+    const u = r / rings;
+    // Толщина: у основания тоньше, посередине пушистее, кончик скруглён.
+    const rad = t.root * k * (0.75 + 0.45 * Math.sin(Math.PI * Math.min(1, u * 1.3)) * (1 - u * 0.4)) * Math.sqrt(Math.max(0, 1 - Math.max(0, (u - 0.93) / 0.07) ** 2));
+    const up2 = new T.Vector3().crossVectors(side, dir).normalize();
+    for (let a = 0; a < TAIL_SIDES; a++) {
+      const ang = (a / TAIL_SIDES) * Math.PI * 2;
+      ring.copy(side).multiplyScalar(Math.cos(ang)).addScaledVector(up2, Math.sin(ang));
+      const v = c.clone().addScaledVector(ring, rad).applyMatrix4(toLocal);
+      pos.push(v.x, v.y, v.z);
+      const n = ring.clone().transformDirection(toLocal);
+      nrm.push(n.x, n.y, n.z);
+      wIdx.push(i, i + 1, 0, 0);
+      wGt.push(1 - f, f, 0, 0);
+    }
+  }
+  for (let r = 0; r < rings; r++) {
+    for (let a = 0; a < TAIL_SIDES; a++) {
+      const p = r * TAIL_SIDES + a;
+      const q = r * TAIL_SIDES + ((a + 1) % TAIL_SIDES);
+      idx.push(p, p + TAIL_SIDES, q, q, p + TAIL_SIDES, q + TAIL_SIDES);
+    }
+  }
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new T.Float32BufferAttribute(nrm, 3));
+  geo.setAttribute('skinIndex', new T.Uint16BufferAttribute(wIdx, 4));
+  geo.setAttribute('skinWeight', new T.Float32BufferAttribute(wGt, 4));
+  geo.setIndex(idx);
+  const mesh = new T.SkinnedMesh(geo, new T.MeshToonMaterial({ color: t.color }));
+  mesh.name = 'Tail';
+  mesh.frustumCulled = false;
+  vrm.scene.add(mesh);
+  mesh.updateMatrixWorld(true);
+  mesh.bind(new T.Skeleton(chain));
+  // Пружины: у основания жёстче, к кончику мягче; та же система отсчёта, что у волос.
+  const Joint = sm.joints.values().next().value?.constructor;
+  if (!Joint || location.search.includes('notail')) return;
+  const groups = sm.colliderGroups;
+  for (let i = 0; i < TAIL_BONES; i++) {
+    const j = new Joint(chain[i], chain[i + 1], {
+      hitRadius: t.root * k,
+      stiffness: 2.6 - 1.4 * (i / TAIL_BONES),
+      gravityPower: 0.04,
+      dragForce: 0.45,
+    }, groups);
+    j.center = springCenter;
+    j.setInitState();
+    sm.addJoint(j);
+  }
 }
 
 // ---------- вторичная физика: волосы, юбка, рукава ----------
@@ -805,6 +948,21 @@ api.onAct?.((name) => {
     if (name === 'wow') surprisedUntil = performance.now() + 900;
     gesture(name, name === 'folded' ? 5 : 0);
   }
+});
+
+// Её собственное желание из внутренней жизни (src/core/life.js). Только тело, ничего на компьютере.
+api.onWant?.((kind) => {
+  if (press?.dragging || chore || busy() || pos.y < ground() - 1) return;
+  if (seated() && kind !== 'sulk') return; // сидит или спит — не дёргаем
+  if (kind === 'perch') {
+    if (!perch && canWalk() && usable(plat)) jumpTo(plat);
+    else start('lookAround', rand(3.5, 5.5), { side: Math.random() < 0.5 ? -1 : 1 });
+  } else if (kind === 'sit') start('sit', rand(30, 60), { asked: true });
+  else if (kind === 'sulk') gesture('folded', rand(6, 10));
+  else if (kind === 'yawn') start('yawn', 2.6);
+  else if (kind === 'stretch') start('stretch', 3.4);
+  else if (kind === 'hobby' && cfg.mode !== 'quiet') hobby();
+  else if (kind === 'dance' && cfg.mode !== 'quiet') gesture('dance');
 });
 
 // Строгий режим: человек отвлёкся. warn — идёт к окну, смотрит на него и качает головой;
@@ -1617,7 +1775,7 @@ function update(dt, now) {
 }
 
 // ---------- дела руками: значки, окна, предметы ----------
-// Главный процесс (src/desk.js) просит: подлететь к кнопке окна и нажать (press), или взять значок
+// Главный процесс (src/pc/desk.js) просит: подлететь к кнопке окна и нажать (press), или взять значок
 // и унести (carry). Она отвечает шагами grab / drop / hit — в этот миг делается настоящее действие — и done.
 
 const emojiTex = {};

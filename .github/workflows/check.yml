@@ -1,0 +1,36 @@
+# Быстрая проверка каждого PR и каждого изменения main: синтаксис всех файлов и тесты.
+# Занимает 2–3 минуты. Если тут красный крестик — в PR есть ошибка, вливать его нельзя.
+name: Проверка
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Сам Electron для проверок не нужен: тесты идут в обычном Node.
+      - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+
+      - name: Синтаксис
+        run: npm run check
+
+      - name: Тесты
+        run: npm test

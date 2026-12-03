@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const sherpa = require('sherpa-onnx-node');
-const { modelsDir } = require('./models');
+const { modelsDir } = require('../core/models');
 
 const RATE = 16000;
 // VAD замечает речь с опозданием и съедает начало фразы — как раз короткое «Таси,».

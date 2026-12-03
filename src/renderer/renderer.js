@@ -546,10 +546,10 @@ window.tasi.pc.onEvent((ev) => {
 
 // Карточка «Да / Нет» перед удалением, выключением и сменой настроек.
 // Ответить можно кнопкой, словом в поле ввода или голосом («да» / «нет», имя не нужно), Esc — нет.
-const YES = /^(да|ага|угу|давай|конечно|подтверждаю|подтвердить|удаляй|удали|выключай|можно|ок|окей|okay|ok|yes|верно|точно|разрешаю)([\s,.!]|$)/i;
-const NO = /^(нет|не|неа|отмена|отмени|стоп|стой|no|не надо|передумал|передумала)([\s,.!]|$)/i;
+// Непонятный ответ — не «да»: переспрашиваем (слова разбирает confirmwords.js).
+const CONFIRM_REASK = 2; // столько раз переспросить, потом отменить и ответить на слова
 const confirmCard = {
-  pending: null, // { id, el }
+  pending: null, // { id, el, voice, reask, heard }
 
   show({ id, question, detail }) {
     this.close();
@@ -567,28 +567,57 @@ const confirmCard = {
     if (currentBotEl?.isConnected) log.insertBefore(el, currentBotEl);
     else log.appendChild(el);
     log.scrollTop = log.scrollHeight;
-    this.pending = { id, el };
+    // voice — просили голосом: ответа тоже ждём голосом, микрофон откроется сам.
+    this.pending = { id, el, voice: replyVoice, reask: 0, heard: '' };
     showBubble(`${question} Да или нет?`);
     setStatus('жду «да» или «нет»…');
-    if (speakReply && settings.autoSpeak) {
-      tts.feed(`${question} `, true);
-      tts.flush();
-    }
     if (!expanded) setExpanded(true);
     yesBtn.focus();
+    this.say(question);
   },
 
-  answer(yes, said = '') {
+  // Сказать вопрос (или переспросить) и, когда договорит, слушать ответ.
+  say(text) {
+    if (settings.autoSpeak && (this.pending.voice || speakReply)) {
+      tts.feed(`${text} `, true);
+      tts.flush();
+    }
+    if (!tts.speaking && !tts.queue.length) this.listen();
+  },
+
+  // Озвучка кончилась (listen.spoke). «Всегда слушать» и так слышит ответ, иначе открываем микрофон
+  // на одну фразу — как будто нажали кнопку, — но только если и спрашивали голосом.
+  listen() {
+    const p = this.pending;
+    if (!p?.voice || listen.stream || mic.active || mic.starting || mic.transcribing) return;
+    clearTimeout(this.micTimer);
+    this.micTimer = setTimeout(() => {
+      if (this.pending === p && !tts.speaking && !mic.active && !mic.transcribing) mic.start();
+    }, ECHO_TAIL_MS);
+  },
+
+  answer(yes, said = '', heard = '') {
     if (!this.pending) return;
+    this.pending.heard = heard;
     window.tasi.pc.answer(this.pending.id, yes, said);
     this.done(this.pending.id, yes);
   },
 
+  // Ответ словами (голосом или в поле ввода). Выполняем только на явное «да».
   answerText(text) {
-    const t = text.replace(/^[\s,.!?…-]+/, '');
-    if (YES.test(t) && !/^не\s/i.test(t)) this.answer(true);
-    else if (NO.test(t)) this.answer(false);
-    else this.answer(false, text); // сказали что-то другое — не выполняем, компаньон ответит на слова
+    const p = this.pending;
+    if (!p) return;
+    const v = confirmAnswer(text, settings.name);
+    if (v === 'noise') return this.listen(); // обрывок без слов: ждём дальше
+    if (v === 'yes') return this.answer(true, '', text);
+    if (v === 'no') return this.answer(false, '', text);
+    // Непонятно: переспрашиваем, а после нескольких раз отменяем и отвечаем на сами слова.
+    if (++p.reask > CONFIRM_REASK) return this.answer(false, text, text);
+    const ask = p.reask === 1 ? 'Не поняла. Скажите «да» или «нет».' : 'Так да или нет? Без ясного «да» делать не буду.';
+    addMessage('bot', ask);
+    showBubble(ask);
+    setStatus('жду «да» или «нет»…');
+    this.say(ask);
   },
 
   // Ответ получен (или главный процесс сам закрыл карточку: таймаут, Esc).
@@ -598,9 +627,11 @@ const confirmCard = {
     el.classList.add('answered');
     const res = document.createElement('div');
     res.className = 'confirm-res';
-    res.textContent = yes ? 'Вы ответили: да' : 'Отменено';
+    const heard = this.pending.heard ? ` («${this.pending.heard.slice(0, 60)}»)` : '';
+    res.textContent = (yes ? 'Вы ответили: да' : 'Отменено') + heard;
     el.appendChild(res);
     this.pending = null;
+    clearTimeout(this.micTimer);
     setStatus('думает…');
   },
 
@@ -963,6 +994,7 @@ const FOLLOW_UP_MS = 8000; // без беседы: после ответа ст�
 // чтобы «хватит ли денег на билет» или «пока не знаю» беседу не заканчивали.
 const GOODBYE = /^(?:(?:ну|ладно|всё|все|ок|окей|давай|спасибо|большое|тогда)[\s,.!-]*)*(?:пока|до свидания|до встречи|до завтра|до связи|спокойной ночи|увидимся|хватит|отбой|конец беседы|можешь не слушать|всё,? спасибо|все,? спасибо)(?:[\s,.!-]*(?:пока|спасибо|большое|всё|все|друг))*[\s,.!?…-]*$/i;
 const ECHO_TAIL_MS = 500; // после озвучки ещё немного не слушаем: хвост эха
+const OVERLAP_MS = 1500; // речь человека, начатую за столько до конца её озвучки, тоже дослушиваем
 
 const listen = {
   ctx: null,
@@ -1062,10 +1094,25 @@ const listen = {
       return;
     }
     if (this.dirty) {
-      window.tasi.listen.reset();
       this.dirty = false;
+      // Человек заговорил на её последних словах или сразу после: его начало пришлось на «хвост эха», когда
+      // звук не слушали. Берём его из записи перебивания (barge.ring), иначе фраза терялась целиком —
+      // и как обрывок после сброса, и потому что первые полсекунды выброшены.
+      const from = this.overlapStart();
+      window.tasi.listen.reset(from == null ? false : 'tail');
+      if (from != null) {
+        this.overlapSaid = this.lastSaid;
+        return window.tasi.listen.audio(barge.since(from - barge.PRE_ROLL_MS)); // текущий кадр там уже есть
+      }
     }
     window.tasi.listen.audio(new Float32Array(samples));
+  },
+
+  // Когда человек начал говорить поверх конца её речи или в «хвосте эха» (по громкости, как у перебивания).
+  overlapStart() {
+    if (!this.spokeAt || performance.now() - this.spokeAt > 3000) return null;
+    const on = barge.voiceOnsets.find((t) => t >= this.spokeAt - OVERLAP_MS);
+    return on ?? null;
   },
 
   // Компаньон договорил: эхо его голоса ещё может прийти в микрофон.
@@ -1073,6 +1120,9 @@ const listen = {
     // Она договорила, синтез свободен: заранее готовим «угу», чтобы потом не опаздывало и не тормозило ответы.
     if (this.convo && settings.backchannel !== false) backchannel.WORDS.forEach((w) => backchannel.clip(w));
     this.quietUntil = Date.now() + ECHO_TAIL_MS;
+    this.spokeAt = performance.now();
+    this.lastSaid = tts.said.slice(-2).map((s) => s.text).join(' ');
+    confirmCard.listen(); // ждёт «да» или «нет»: дослушиваем ответ без кнопки
     if (this.followUntil === Infinity) this.followUntil = Date.now() + ECHO_TAIL_MS + this.windowMs();
   },
 
@@ -1102,6 +1152,10 @@ const listen = {
 
   heard({ text, named, startedAt }) {
     if (!this.stream || this.gated()) return;
+    // Фраза, начатая на её последних словах: если это её же голос из колонок — не слова человека.
+    const own = this.overlapSaid;
+    this.overlapSaid = null;
+    if (own && echoOf(text, own, false)) return;
     if (focusCard.pending) {
       const bare = text.replace(new RegExp(`(^|[\\s,.!?])${escapeRe(settings.name)}(?=[\\s,.!?]|$)`, 'giu'), ' ').replace(/^[\s,.!?…-]+/, '');
       if (FOCUS_STOP.test(bare)) return focusCard.cancel();
@@ -1181,7 +1235,7 @@ window.tasi.listen.onTranscribing((v) => {
 window.tasi.listen.onHeard((h) => (h.mic && barge.state === 'capture' ? barge.heard(h) : h.mic ? mic.heard(h) : listen.heard(h)));
 
 // Короткие реакции слушателя: человек задумался посреди долгой мысли, она тихо отвечает «угу» или «понимаю».
-// Когда и какое слово — решает src/listen.js; здесь только: обращаются ли к ней и можно ли сейчас звучать.
+// Когда и какое слово — решает src/voice/listen.js; здесь только: обращаются ли к ней и можно ли сейчас звучать.
 // Звук синтезируется один раз на голос и потом берётся из памяти; не успел — в этот раз промолчим.
 const backchannel = {
   clips: new Map(), // 'голос|скорость|слово' → Promise<AudioBuffer|null>
@@ -1255,8 +1309,17 @@ const pct = (xs, q) => {
   return s[Math.min(s.length - 1, Math.floor(q * s.length))];
 };
 const wordsOf = (t) => (String(t).toLowerCase().replace(/ё/g, 'е').match(/\p{L}+/gu) || []);
+// Её ли это слова (эхо из колонок)? Сравниваем начала слов: распознанное эхо искажено («Знай» вместо
+// «Знаешь»). loose — хватает совпадения по трём буквам и половины слов.
+function echoOf(text, said, loose) {
+  const key = (w) => w.slice(0, loose ? 3 : 4);
+  const own = new Set(wordsOf(said).map(key));
+  const long = wordsOf(text).filter((w) => w.length >= 3);
+  const mine = long.filter((w) => own.has(key(w))).length;
+  return long.length > 0 && mine / long.length >= (loose ? 0.5 : 0.75);
+}
 
-// Где в тексте ответа кончается сказанное вслух (в озвучке нет разметки и меток движений). Как в src/chat.js.
+// Где в тексте ответа кончается сказанное вслух (в озвучке нет разметки и меток движений). Как в src/talk/chat.js.
 function spokenEnd(full, spoken) {
   const norm = (c) => c.toLowerCase().replace('ё', 'е');
   const isWord = (c) => /[\p{L}\p{N}]/u.test(c);
@@ -1300,6 +1363,7 @@ const barge = {
   frames: 0,
   lag: null, // на сколько кадров её голос запаздывает в микрофоне (по совпадению громкости)
   onset: null,
+  voiceOnsets: [], // performance.now() последних начал громкой речи
   vad: false, // Silero в главном процессе: слышна речь
   vadOn: false,
   floor: -60, // фон комнаты, дБ
@@ -1383,6 +1447,11 @@ const barge = {
     for (let i = Math.max(0, n - this.WINDOW); i < n; i++) count += H[i].hit ? 1 : 0;
     if (!count) this.onset = null;
     else if (h.hit && this.onset == null) this.onset = now - this.FRAME / 16;
+    // Начала громкой речи (не одиночный стук): по ним «Всегда слушать» дослушивает фразу, начатую на её последних словах.
+    if (count >= 3 && this.onset != null && this.voiceOnsets.at(-1) !== this.onset) {
+      this.voiceOnsets.push(this.onset);
+      if (this.voiceOnsets.length > 5) this.voiceOnsets.shift();
+    }
     if (!count && now > this.learnUntil) this.learn(h, sys);
     if (++this.frames % 31 === 0) this.findLag(); // раз в секунду
     this.extra = Math.max(0, this.extra - 0.002);
@@ -1506,16 +1575,8 @@ const barge = {
   // Слова человека, эхо её голоса или шум.
   judge(text) {
     if ((String(text).match(/\p{L}/gu) || []).length < 2) return 'empty';
-    if (this.trig.echoRisk) {
-      // Её ли это слова (эхо из колонок)? Сравниваем начала слов: распознанное эхо искажено («Знай» вместо
-      // «Знаешь»). Если громкость была еле выше порога, хватает совпадения по трём буквам и половины слов.
-      const loose = this.trig.margin < 6;
-      const key = (w) => w.slice(0, loose ? 3 : 4);
-      const own = new Set(wordsOf(`${this.trig.sentence} ${this.trig.spoken.slice(-200)}`).map(key));
-      const long = wordsOf(text).filter((w) => w.length >= 3);
-      const mine = long.filter((w) => own.has(key(w))).length;
-      if (long.length && mine / long.length >= (loose ? 0.5 : 0.75)) return 'echo';
-    }
+    // Если громкость была еле выше порога, сверяем с её словами строже.
+    if (this.trig.echoRisk && echoOf(text, `${this.trig.sentence} ${this.trig.spoken.slice(-200)}`, this.trig.margin < 6)) return 'echo';
     return 'speech';
   },
 
@@ -1997,6 +2058,8 @@ function fillForms() {
   field(personaPage, 'characterEnabled').checked = settings.characterEnabled !== false;
   field(personaPage, 'characterWalk').checked = settings.characterWalk !== false;
   field(personaPage, 'deskPlay').checked = settings.deskPlay !== false;
+  field(personaPage, 'innerLife').checked = settings.innerLife !== false;
+  showLife();
   field(personaPage, 'characterModel').value = settings.characterModel || 'shino';
   field(personaPage, 'characterWindows').checked = settings.characterWindows !== false;
   field(personaPage, 'characterHeight').value = settings.characterHeight;
@@ -2077,6 +2140,14 @@ field(personaPage, 'swearing').addEventListener('change', (e) => saveSettings({ 
 field(personaPage, 'characterEnabled').addEventListener('change', (e) => saveSettings({ characterEnabled: e.target.checked }));
 field(personaPage, 'characterWalk').addEventListener('change', (e) => saveSettings({ characterWalk: e.target.checked }));
 field(personaPage, 'deskPlay').addEventListener('change', (e) => saveSettings({ deskPlay: e.target.checked }));
+field(personaPage, 'innerLife').addEventListener('change', (e) => saveSettings({ innerLife: e.target.checked }).then(showLife));
+// Как она себя чувствует сейчас (src/core/life.js) — строка под переключателем.
+async function showLife() {
+  const on = settings.innerLife !== false;
+  $('lifeHint').textContent = on
+    ? `Сейчас: ${(await window.tasi.lifeSummary()) || '…'}. Сама решает, чего хочет: поиграть, посидеть на окне, заговорить. В игре во весь экран и во время звонка не мешает.`
+    : 'Выключено: двигается и заговаривает только по таймеру, без своего настроения.';
+}
 field(personaPage, 'characterModel').addEventListener('change', (e) => saveSettings({ characterModel: e.target.value }));
 field(personaPage, 'characterWindows').addEventListener('change', (e) => saveSettings({ characterWindows: e.target.checked }));
 field(personaPage, 'characterHeight').addEventListener('input', (e) => ($('characterHeightValue').textContent = e.target.value));
@@ -2197,7 +2268,7 @@ field(aiPage, 'provider').addEventListener('change', (e) => {
 });
 
 // ---------- своя модель на компьютере (Ollama) ----------
-// Список приходит из главного процесса (src/local.js) уже с оценкой, потянет ли модель этот компьютер.
+// Список приходит из главного процесса (src/talk/local.js) уже с оценкой, потянет ли модель этот компьютер.
 // Скачивается только выбранная модель и только по кнопке.
 let localCat = null;
 const localPulls = new Map(); // id → последний прогресс скачивания
@@ -2624,9 +2695,13 @@ const initiative = {
     if (this.streak >= (MAX_STREAK[settings.mode] || 0)) return;
     if (busy || mic.active || mic.starting || mic.transcribing || listen.speech || listen.transcribing || tts.speaking || tts.held || barge.state !== 'idle' || input.value.trim() || !modeMenu.hidden) return;
     // После смены занятия (видит постоянное зрение) в разговорном режиме можно отозваться через 2 минуты тишины.
-    const wait = this.nudged && settings.mode === 'chatty' && settings.senseComments ? Math.min(interval, 120000) : interval;
+    let wait = this.nudged && settings.mode === 'chatty' && settings.senseComments ? Math.min(interval, 120000) : interval;
+    // Ей самой захотелось заговорить (внутренняя жизнь): хватит минуты тишины. Желание живёт 10 минут.
+    if (this.urge && Date.now() - this.urge > 10 * 60000) this.urge = 0;
+    if (this.urge) wait = 60000;
     if (Date.now() - this.lastActivity < wait) return;
     this.nudged = false;
+    this.urge = 0;
     this.running = true;
     setBusy(true);
     let finish;
@@ -2659,6 +2734,7 @@ function noteActivity(reply = false) {
   if (reply) initiative.streak = 0;
 }
 setInterval(() => initiative.tick(), 15000);
+window.tasi.onLifeUrge(() => (initiative.urge = Date.now()));
 
 function applySettings() {
   $('companionName').textContent = settings.name;

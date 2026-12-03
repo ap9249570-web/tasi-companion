@@ -19,7 +19,8 @@ if (!process.versions.electron) {
     getAppPath: () => path.join(fixture, 'application'),
     setPath() {},
     whenReady: () => Promise.resolve(),
-    exit: (code) => { process.exitCode = code; },
+    // Выходим сразу: фоновые процессы (PowerShell) иначе держат проверку бесконечно.
+    exit: (code) => process.exit(code),
   };
   const shell = {
     openPath: async (p) => { shellEvents.push(['open', p]); return ''; },
@@ -100,15 +101,15 @@ app.whenReady().then(async () => {
       process.env.TASI_PCCTL_TEST_PIDS = '999999999'; // ни одного настоящего окна
     }
 
-    const pc = require('../src/pc');
-    const play = require('../src/pcplay');
+    const pc = require('../src/pc/pc');
+    const play = require('../src/pc/pcplay');
     const yes = { confirm: async () => ({ yes: true }) };
     let asked = '';
     const yesLog = { confirm: async (q, d) => ((asked = `${q}\n${d}`), { yes: true }) };
 
     // ---------- 1. выключатели ----------
     writeSettings({});
-    const s0 = require('../src/settings').load();
+    const s0 = require('../src/core/settings').load();
     ok('по умолчанию «Хозяйничать» выключено', s0.pcControl === false);
     ok('по умолчанию выключены все отдельные действия', s0.pcOpen === false && ['pcMinimize', 'pcCloseTab', 'pcCloseWindow', 'pcMove', 'pcOrganize', 'pcMkdir', 'pcStrict'].every((k) => s0[k] === false));
     const playKinds = Object.keys(play.COMMANDS);
@@ -122,9 +123,9 @@ app.whenReady().then(async () => {
     const r1 = await pc.run({ kind: 'ПЕРЕМЕСТИТЬ', arg: 'a | b' }, yes);
     ok('главный включён, перемещение не разрешено → отказ', !r1.ok && /не разрешено/.test(r1.text), r1.text);
     writeSettings({ ...ALL_ON, pcEnabled: false });
-    ok('управление компьютером выключено → команд нет', pc.kinds(require('../src/settings').load()).length === 0);
+    ok('управление компьютером выключено → команд нет', pc.kinds(require('../src/core/settings').load()).length === 0);
     writeSettings(ALL_ON);
-    const settings = require('../src/settings');
+    const settings = require('../src/core/settings');
     const sOn = settings.save(ALL_ON);
     ok('разрешения сохраняются после загрузки', Object.keys(ALL_ON).every(k => settings.load()[k] === true));
     ok('всё разрешено → все команды видны', playKinds.every((k) => pc.kinds(sOn).includes(k)));
@@ -219,7 +220,7 @@ app.whenReady().then(async () => {
       ok('окно «*… не сохранено» не закрывается', !cw.ok && /несохран/.test(cw.text) && !work.exited, cw.text);
       for (const t of ['Документ1 •', '● main.js - Visual Studio Code', 'Untitled (unsaved)', '*Безымянный — Блокнот']) ok(`несохранённое распознаётся: ${t}`, play.unsaved(t));
       ok('обычный заголовок — не несохранённое', !play.unsaved('Смешные котики - YouTube'));
-      const focus = require('../src/focus');
+      const focus = require('../src/pc/focus');
       ok('строгий режим не закрывает несохранённое (только сворачивает)', focus.chooseAction({ title: '*Курсовая - YouTube' }, { browser: true }, sOn) === 'min');
       ok('строгий режим: обычная вкладка → закрыть вкладку', focus.chooseAction({ title: 'Котики - YouTube' }, { browser: true }, sOn) === 'tab');
       ok('строгий режим: не браузер → только свернуть', focus.chooseAction({ title: 'Discord' }, { browser: false }, sOn) === 'min');
@@ -237,7 +238,7 @@ app.whenReady().then(async () => {
       // Строгий режим целиком: задача → отвлечение → предупреждение → отсчёт → свернуть.
       const log = [];
       focus.init({
-        settings: () => require('../src/settings').load(),
+        settings: () => require('../src/core/settings').load(),
         warn: (ev) => log.push(['warn', ev]),
         done: (ev) => log.push(['done', ev]),
         info: (t) => log.push(['info', t]),
@@ -265,7 +266,7 @@ app.whenReady().then(async () => {
       const d1 = await waitLog((e) => e[0] === 'done', 15000);
       ok('через ~10 с окно свёрнуто', d1 && d1[1].outcome === 'done' && (await fun.until((e) => e.minimized, 3000)), d1 ? `${Date.now() - t0} мс: ${d1[1].text}` : 'нет итога');
       ok('…отчёт говорит, как вернуть', d1 && /Вернуть|верни как было/.test(d1[1].text));
-      // Анимация «нажать рукой» идёт через src/desk.js (персонаж подлетает к кнопке окна); здесь персонажа нет.
+      // Анимация «нажать рукой» идёт через src/pc/desk.js (персонаж подлетает к кнопке окна); здесь персонажа нет.
       const ur = await pc.run({ kind: 'ВЕРНУТЬ', arg: 'как было' }, yes);
       ok('«верни как было» разворачивает окно', ur.ok && (await fun.until((e) => e.restored, 3000)), ur.text);
 
@@ -274,7 +275,7 @@ app.whenReady().then(async () => {
       focus.setTask('курсовая', 30);
       // Отмены проверяем на событиях «активное окно сменилось», поданных напрямую:
       // настоящая слежка видела бы окна пользователя, который в это время работает за компьютером.
-      require('../src/winwatch').unwatch('focus');
+      require('../src/senses/winwatch').unwatch('focus');
       log.length = 0;
       const funInfo = { id: fun.info.hwnd, pid: fun.info.pid, title: 'Смешные котики - YouTube — Tasi test', proc: 'electron', x: 40, y: 40, w: 360, h: 160 };
       const workInfo = { id: work.info.hwnd, pid: work.info.pid, title: 'Курсовая — Tasi test', proc: 'electron', x: 40, y: 240, w: 360, h: 160 };
@@ -321,7 +322,7 @@ app.whenReady().then(async () => {
       // Мельком переключился (меньше 3 с) — не считается.
       focus.clearTask();
       focus.setTask('курсовая', 30);
-      require('../src/winwatch').unwatch('focus');
+      require('../src/senses/winwatch').unwatch('focus');
       log.length = 0;
       focus.onForeground(funInfo);
       await wait(1500);
@@ -365,7 +366,7 @@ app.whenReady().then(async () => {
     for (const w of wins) w.send({ quit: true });
     await wait(500);
     for (const w of wins) if (!w.exited) w.child.kill();
-    require('../src/winwatch').stop();
+    require('../src/senses/winwatch').stop();
     if (!process.versions.electron && path.dirname(fixture) === checkout && path.basename(fixture).startsWith('.pcctl-test-')) {
       fs.rmSync(fixture, { recursive: true, force: true });
     }

@@ -9,7 +9,7 @@ const path = require('path');
 
 const WIN = process.platform === 'win32';
 const pc = () => require('./pc');
-const mascot = () => require('./mascot');
+const mascot = () => require('../character/mascot');
 
 // String.raw: в C# есть обратные косые черты.
 const DESK_CS = String.raw`
@@ -165,7 +165,7 @@ while ($true) {
   [Console]::Out.Flush()
 }`;
 function startWorker() {
-  const script = require('./pstypes').cacheTypes(WORKER_PS);
+  const script = require('../core/pstypes').cacheTypes(WORKER_PS);
   const child = require('child_process').spawn(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
@@ -336,7 +336,6 @@ async function carry(file, dest, on) {
 
 const norm = (s) => pc().norm(s);
 const HERE = /^(|эт\S*|вот\S*|тот|та|то|под (курсором|мышк\S*|стрелк\S*)|курсор\S*|мышк\S*|которы\S* (показываю|указываю)|сюда|здесь)( .*)?$/;
-const DIRS = { лев: [-1, 0], влев: [-1, 0], прав: [1, 0], вправ: [1, 0], верх: [0, -1], вверх: [0, -1], наверх: [0, -1], низ: [0, 1], вниз: [0, 1] };
 
 // Значок под курсором мыши (или ближайший к нему, если курсор рядом).
 function underCursor(list, sx, sy) {
@@ -375,7 +374,40 @@ function freeCell(list, sx, sy, x, y) {
   return null;
 }
 
-async function moveIcon(arg) {
+// Точка экрана по словам «куда» или null, если места в словах нет. onlyEdge — только углы, края и центр
+// (так читаем фразу самого человека, где есть и другие слова).
+const UP = /(^| )(верх\S*|вверх\S*|наверх\S*|сверху)( |$)/;
+const DOWN = /(^| )(низ\S*|вниз\S*|снизу|нижн\S*)( |$)/;
+const RIGHT = /(^| )(правы\S*|прав(ого|ом|ому|ая|ую|ое|ой)|вправо|справа|направо)( |$)/;
+const LEFT = /(^| )(левы\S*|лев(ого|ом|ому|ая|ую|ое|ой)|влево|слева|налево)( |$)/;
+function spot(q, icon, sx, sy, area, onlyEdge = false) {
+  if (!q) return onlyEdge ? null : { x: icon.x + sx, y: icon.y };
+  const right = area.x + area.width - sx;
+  const bottom = area.y + area.height - sy;
+  const h = RIGHT.test(q) ? 1 : LEFT.test(q) ? -1 : 0;
+  const v = DOWN.test(q) ? 1 : UP.test(q) ? -1 : 0;
+  // «правый верхний», «в угол», «в самый верх», «к правому краю» — к краям экрана.
+  const edge = /угол|угл|кра[йюяе]|сам\S* (верх|низ|прав|лев)|правы|правом|левы|левом|верхн|нижн/.test(q);
+  if (/центр|середин/.test(q)) return { x: area.x + area.width / 2 - sx / 2, y: area.y + area.height / 2 - sy / 2 };
+  if (edge && (h || v || /угол|угл/.test(q))) {
+    return {
+      x: h > 0 ? right : h < 0 ? area.x : /угол|угл/.test(q) ? area.x : icon.x,
+      y: v > 0 ? bottom : v < 0 ? area.y : /угол|угл/.test(q) ? area.y : icon.y,
+    };
+  }
+  if (onlyEdge) return null;
+  if (/(^| )(сюда|курсор|мышк)/.test(q)) {
+    const m = screen.dipToScreenPoint(screen.getCursorScreenPoint());
+    return { x: m.x - sx / 2, y: m.y - sy / 2 };
+  }
+  if (h || v) {
+    const n = Math.min(20, Number(q.match(/\d+/)?.[0]) || 1);
+    return { x: icon.x + h * sx * n, y: icon.y + v * sy * n };
+  }
+  return null;
+}
+
+async function moveIcon(arg, said = '') {
   if (!WIN) return { ok: false, text: 'это умею только в Windows.' };
   const [what = '', where = ''] = String(arg).split('|').map((s) => s.trim());
   const { list, sx, sy } = await icons();
@@ -391,49 +423,46 @@ async function moveIcon(arg) {
         : `значка «${what}» на рабочем столе нет. Есть: ${list.slice(0, 15).map((i) => `«${i.name}»`).join(', ')}.`,
     };
   }
-  // Куда: «влево», «вниз на 2», «сюда» (к курсору), «рядом с Корзиной», «в правый нижний угол»; ничего — на клетку вправо.
-  const q = norm(where);
+  // Куда: «влево», «вниз на 2», «сюда» (к курсору), «рядом с Корзиной», «в правый верхний угол»; ничего — на клетку вправо.
+  // Модель иногда пересказывает место короче, чем сказал человек («вверх» вместо «в правый верхний угол»):
+  // угол или край из слов самого человека важнее.
   const area = screen.getPrimaryDisplay().workArea;
-  let tx = icon.x + sx;
-  let ty = icon.y;
-  const dir = Object.keys(DIRS).find((k) => q.split(' ').some((word) => word.startsWith(k)));
-  const n = Math.min(20, Number(q.match(/\d+/)?.[0]) || 1);
-  if (/(^| )(сюда|курсор|мышк)/.test(q)) {
-    const m = screen.dipToScreenPoint(screen.getCursorScreenPoint());
-    [tx, ty] = [m.x - sx / 2, m.y - sy / 2];
-  } else if (/угол|угл/.test(q)) {
-    tx = /прав/.test(q) ? area.x + area.width - sx : area.x;
-    ty = /низ|нижн/.test(q) ? area.y + area.height - sy : area.y;
-  } else if (/центр|середин/.test(q)) {
-    [tx, ty] = [area.x + area.width / 2 - sx / 2, area.y + area.height / 2 - sy / 2];
-  } else if (dir) {
-    [tx, ty] = [icon.x + DIRS[dir][0] * sx * n, icon.y + DIRS[dir][1] * sy * n];
-  } else if (q) {
-    const other = named(q.replace(/^(рядом|к|ко|возле|около)( с| со)? /, ''));
-    if (!other) return { ok: false, text: `не поняла, куда («${where}»): скажи «влево», «вниз на 2», «сюда» (к курсору), «в угол» или «рядом с <значок>».` };
-    [tx, ty] = [other.x + sx, other.y];
+  let to = spot(norm(where), icon, sx, sy, area);
+  const own = said && spot(norm(said), icon, sx, sy, area, true);
+  if (own) to = own;
+  if (!to) {
+    const other = named(norm(where).replace(/^(рядом|к|ко|возле|около)( с| со)? /, ''));
+    if (!other) return { ok: false, text: `не поняла, куда («${where}»): скажи «влево», «вниз на 2», «сюда» (к курсору), «в правый верхний угол» или «рядом с <значок>».` };
+    to = { x: other.x + sx, y: other.y };
   }
-  const cell = freeCell(list, sx, sy, tx, ty);
+  const cell = freeCell(list, sx, sy, to.x, to.y);
   if (!cell) return { ok: false, text: 'свободного места на рабочем столе не нашла.' };
   const home = { path: icon.path, x: icon.x, y: icon.y };
-  let r = 'bad';
   await perform(
     { kind: 'carry', from: center({ ...icon, sx }), to: center({ ...cell, sx }), ...(await look({ ...icon, sx })) },
     {
       grab: async () => {
         remember(home);
-        await place(home.path, -400, -400);
+        await module.exports.place(home.path, -400, -400);
       },
       drop: async () => {
-        r = await place(home.path, cell.x, cell.y);
+        await module.exports.place(home.path, cell.x, cell.y);
         remember(null);
       },
     },
     { limit: 15000 }
   );
-  if (r !== 'ok') {
-    await place(home.path, home.x, home.y);
-    return { ok: false, text: 'значок не сдвинулся (возможно, на рабочем столе включено «Упорядочить значки автоматически»). Скажи об этом.' };
+  // Проверяем по-настоящему: значок стоит там, куда клали? «ok» от Windows ещё ничего не значит
+  // (при «Упорядочить значки автоматически» Windows молча возвращает его в ряд).
+  const now = (await icons().catch(() => ({ list: [] }))).list.find((i) => i.path === icon.path);
+  const there = now && Math.abs(now.x - cell.x) <= sx / 2 && Math.abs(now.y - cell.y) <= sy / 2;
+  if (!there) {
+    if (!now || now.x < area.x || now.y < area.y) await module.exports.place(home.path, home.x, home.y);
+    return {
+      ok: false,
+      text: `значок «${icon.name}» НЕ передвинут: Windows оставила его на месте (возможно, на рабочем столе включено ` +
+        '«Упорядочить значки автоматически» — правый клик по столу → «Вид»). Честно скажи пользователю, что не получилось.',
+    };
   }
   require('./pcplay').pushUndo({ kind: 'icon', ...home, name: icon.name });
   return { ok: true, show: `значок «${icon.name}» передвинут`, text: `значок «${icon.name}» передвинут. Вернуть: «верни как было».` };
@@ -451,11 +480,15 @@ function schedulePlay() {
   playTimer = setTimeout(playOnce, rand(3, 7) * 60 * 1000);
 }
 
-async function playOnce() {
+// want — она сама захотела поиграть (внутренняя жизнь, src/core/life.js). С включённой внутренней жизнью
+// случайный таймер не играет: значки берёт только от скуки. Возвращает true, если поиграла.
+async function playOnce(want = false) {
+  let played = false;
   try {
     const idle = require('electron').powerMonitor.getSystemIdleTime();
     const s = getSettings();
-    if (WIN && s.deskPlay !== false && s.characterWalk !== false && s.mode !== 'quiet' && idle >= 15 && idle < 80 && mascot().isVisible() && !mascot().handled()) {
+    const when = want ? idle >= 10 && idle < 300 : s.innerLife === false && idle >= 15 && idle < 80;
+    if (WIN && s.deskPlay !== false && s.characterWalk !== false && s.mode !== 'quiet' && when && mascot().isVisible() && !mascot().handled()) {
       const { list, sx } = await icons();
       const area = screen.getPrimaryDisplay().workArea;
       const ok = list.filter((i) => i.x >= area.x && i.y >= area.y && i.x < area.x + area.width - sx && i.y < area.y + area.height - 80);
@@ -477,10 +510,12 @@ async function playOnce() {
           },
           { limit: 25000, optional: true }
         );
+        played = true;
       }
     }
   } catch {}
-  schedulePlay();
+  if (!want) schedulePlay();
+  return played;
 }
 
 function init(settings) {

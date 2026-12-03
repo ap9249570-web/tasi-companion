@@ -1,13 +1,13 @@
 // Проверка сообщений в Telegram и Discord без запуска Tasi.
 //   npx electron scripts/messenger-selftest.js telegram "Макс"   — только поиск: кто нашёлся (ничего не отправляет)
-//   npx electron scripts/messenger-selftest.js discord "max"    — быстрый переход Ctrl+K: какой чат открылся
+//   npx electron scripts/messenger-selftest.js discord "vlad"    — быстрый переход Ctrl+K: какой чат открылся
 //   npx electron scripts/messenger-selftest.js open "Макс"     — открыть первый найденный чат и проверить его, ничего не вписывая и не отправляя
 //   npx electron scripts/messenger-selftest.js read discord     — прочитать последние сообщения открытого чата (ничего не отправляет)
 //   npx electron scripts/messenger-selftest.js saved             — отправить проверочное сообщение себе в «Избранное» Telegram
 const { app } = require('electron');
 
 app.whenReady().then(async () => {
-  const m = require('../src/messenger');
+  const m = require('../src/pc/messenger');
   const [what, query] = process.argv.slice(2).filter((a) => !a.startsWith('--') && !/selftest|^\.$/.test(a));
   try {
     if (what === 'saved') {

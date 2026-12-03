@@ -12,6 +12,13 @@
   файлах: пользоваться может кто угодно, в том числе в коммерческих целях, изменять и распространять можно,
   указывать автора не обязательно. Изменено для Tasi: текстуры уменьшены до 1024 пикселей (`scripts/shrink-vrm.js`).
 
+- `models/neko.vrm` и `models/neko2.vrm` — кошкодевочки **Нэко** и **Мия**: официальные образцы **AvatarSample_B** и **AvatarSample_A** от VRoid Project (pixiv Inc.),
+  копии с зеркала [B](https://dist.ayaka.moe/vrm-models/VRoid-Hub/AvatarSample-B/AvatarSample_B.vrm) и [A](https://dist.ayaka.moe/vrm-models/VRoid-Hub/AvatarSample-A/AvatarSample_A.vrm). Условия, записанные в самих файлах
+  ([лицензия VRoid Hub](https://hub.vroid.com/license?allowed_to_use_user=everyone&characterization_allowed_user=everyone&corporate_commercial_use=allow&credit=unnecessary&modification=allow&personal_commercial_use=profit&redistribution=allow&sexual_expression=allow&version=1&violent_expression=allow)):
+  пользоваться может кто угодно, в том числе в коммерческих целях, изменять и распространять можно, указывать автора не обязательно.
+  Изменено для Tasi: текстуры уменьшены до 1024 пикселей (`scripts/shrink-vrm.js`). Кошачьи ушки и хвост дорисовывает
+  `character.js` (`addEars`, `addTail`), в файлах моделей их нет.
+
 - `tasi.vrm` — прежняя Таси: образец **VRM1_Constraint_Twist_Sample** от pixiv Inc. из репозитория
   [pixiv/three-vrm](https://github.com/pixiv/three-vrm/tree/dev/packages/three-vrm/examples/models),
   © 2022 pixiv Inc., лицензия [VRM Public License 1.0](https://vrm.dev/licenses/1.0/): использовать может кто угодно,

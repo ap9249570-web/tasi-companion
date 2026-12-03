@@ -3,7 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const sherpa = require('sherpa-onnx-node');
-const { modelsDir } = require('./models');
+const { modelsDir } = require('../core/models');
 
 // Голоса, встроенные в сборку. model — имя папки в models/tts (по умолчанию совпадает с id).
 // «Аниме» — та же Ирина, но выше и живее: модель говорит медленнее, а звук играется быстрее,

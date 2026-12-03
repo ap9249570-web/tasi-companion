@@ -4,7 +4,7 @@
 // Отменить: «стоп» (словом или голосом), клик по ней, кнопка в чате или просто вернуться к делу.
 // Сворачивает окно или закрывает вкладку; закрыть может только браузер, и никогда — окно с несохранённой работой.
 const { screen } = require('electron');
-const winwatch = require('./winwatch');
+const winwatch = require('../senses/winwatch');
 const play = require('./pcplay');
 
 const COUNTDOWN = 10; // секунд на «одумайся»
@@ -240,7 +240,7 @@ async function execute(id) {
   }
   let r;
   try {
-    // Края окна в точках экрана: персонаж подлетит и нажмёт рукой (src/desk.js).
+    // Края окна в точках экрана: персонаж подлетит и нажмёт рукой (src/pc/desk.js).
     const b = screen.dipToScreenRect(null, { x: fresh.x, y: fresh.y, width: fresh.w, height: fresh.h });
     const rect = [b.x, b.y, b.x + b.width, b.y + b.height];
     r = await play.actOn({ h: fresh.id, pid: fresh.pid, title: fresh.title, r: rect }, action, { foreground: true });

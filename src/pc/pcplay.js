@@ -1,7 +1,7 @@
 // «Хозяйничать на компьютере»: окна, вкладки, файлы и папки — по-игровому, но осторожно.
 // Всё выключено, пока пользователь сам не включит главный выключатель (pcControl) и нужный переключатель.
 // Правила, которые не отключаются ничем:
-// - файлы удаляем только в корзину, с переключателем pcDelete и «Да» (src/pc.js);
+// - файлы удаляем только в корзину, с переключателем pcDelete и «Да» (src/pc/pc.js);
 // - системные папки, Program Files, AppData, папки-точки в профиле, корни дисков и папка самого Tasi — только отказ;
 // - окна закрываются мягко (WM_CLOSE, как крестиком), процессы никогда не убиваются;
 // - окно с несохранённой работой в заголовке («*», «•», «не сохранено», unsaved) не закрывается;
@@ -38,7 +38,7 @@ function allowed(s, need) {
 }
 
 function refusal(need) {
-  const s = require('./settings').load();
+  const s = require('../core/settings').load();
   if (s.pcEnabled === false) return 'управление компьютером выключено в настройках. Действие не выполнено, скажи об этом.';
   if (s.pcControl !== true) return 'в настройках выключено «Хозяйничать на компьютере». Действие не выполнено; скажи, что это включается на вкладке «ИИ».';
   if (!allowed(s, need)) return `в настройках не разрешено «${LABELS[need] || need}». Действие не выполнено; скажи, что это можно разрешить на вкладке «ИИ».`;
@@ -48,7 +48,7 @@ function refusal(need) {
 // ---------- защищённые пути ----------
 
 // Только для самопроверки: дополнительная разрешённая папка и окна только этих процессов.
-const selftest = !app.isPackaged && process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__dirname, '../scripts/pcctl-selftest.js');
+const selftest = !app.isPackaged && process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__dirname, '../../scripts/pcctl-selftest.js');
 const TEST_PIDS = new Set(selftest ? String(process.env.TASI_PCCTL_TEST_PIDS || '').split(',').map(Number).filter(Boolean) : []);
 
 function under(p, base) {
@@ -403,7 +403,7 @@ async function actOn(w, what, { foreground = false } = {}) {
     20000,
     { TASI_H: String(Number(w.h)), TASI_P: String(Number(w.pid)), TASI_WHAT: what, TASI_TITLE: w.title || '', TASI_FG: foreground ? '1' : '0' }
   );
-  // Закрыть, свернуть, закрыть вкладку — персонаж подлетает и нажимает рукой (src/desk.js); w.r — края окна.
+  // Закрыть, свернуть, закрыть вкладку — персонаж подлетает и нажимает рукой (src/pc/desk.js); w.r — края окна.
   const out = ['close', 'tab', 'min'].includes(what) ? await require('./desk').press(w.r, what, run) : await run();
   return String(out || '').trim().split(/\s+/).pop() || 'bad';
 }
@@ -512,7 +512,7 @@ async function move(arg) {
   if (same(path.dirname(from), dir)) return { ok: false, text: `«${path.basename(from)}» уже лежит в этой папке.` };
   const to = freeName(dir, path.basename(from));
   let item;
-  // С рабочего стола — персонаж берёт значок в руки и уносит к папке (src/desk.js); файл переносится, когда взяла.
+  // С рабочего стола — персонаж берёт значок в руки и уносит к папке (src/pc/desk.js); файл переносится, когда взяла.
   await require('./desk').carry(from, dir, { grab: async () => (item = await moveOne(from, to)) });
   pushUndo({ kind: 'move', items: [item], dirs: [] });
   return {
@@ -771,13 +771,15 @@ async function focusCmd(arg) {
 
 // ---------- белый список ----------
 
+const SPOT = /угол|угл|вправо|влево|вверх|вниз|наверх|сюда|правы|левы|верхн|нижн|центр|середин/i;
 const COMMANDS = {
   'ЗАКРЫТЬ ВКЛАДКУ': { run: (a) => closeTab(a), label: 'Закрываю вкладку', play: 'pcCloseTab' },
   'ЗАКРЫТЬ ОКНО': { run: (a, confirm) => closeWindow(a, confirm), label: 'Закрываю окно', play: 'pcCloseWindow' },
   'ПОКАЗАТЬ В ПАПКЕ': { run: (a) => show(a), label: 'Показываю', play: 'pcOpen' },
-  ПЕРЕМЕСТИТЬ: { run: (a) => move(a), label: 'Перемещаю', play: 'pcMove' },
+  // «Перемести папку в правый верхний угол» — это про значок на столе, а не про перенос файла в другую папку.
+  ПЕРЕМЕСТИТЬ: { run: (a, _c, _s, said) => (SPOT.test(String(a).split('|')[1] || '') ? require('./desk').moveIcon(a, said) : move(a)), label: 'Перемещаю', play: 'pcMove' },
   ПЕРЕИМЕНОВАТЬ: { run: (a) => rename(a), label: 'Переименовываю', play: 'pcMove' },
-  ЗНАЧОК: { run: (a) => require('./desk').moveIcon(a), label: 'Двигаю значок', play: 'pcMove' },
+  ЗНАЧОК: { run: (a, _c, _s, said) => require('./desk').moveIcon(a, said), label: 'Двигаю значок', play: 'pcMove' },
   'СОЗДАТЬ ПАПКУ': { run: (a) => mkdir(a), label: 'Создаю папку', play: 'pcMkdir' },
   'РАЗОБРАТЬ ПАПКУ': { run: (a, confirm) => organize(a, confirm), label: 'Разбираю папку', play: 'pcOrganize' },
   ВЕРНУТЬ: { run: () => undo(), label: 'Возвращаю как было', play: 'any' },
@@ -796,7 +798,9 @@ function hint(s) {
     lines.push('[[ЗНАЧОК: какой | куда]] — передвинуть значок на рабочем столе: ты подлетаешь, берёшь его в руки и переносишь. ' +
       'Какой: название значка или «под курсором» (когда пользователь показывает мышкой: «вот этот», «этот»). ' +
       'Куда: «влево», «вправо», «вверх», «вниз», «вниз на 2», «сюда» (туда, где курсор), «в правый нижний угол», «рядом с Корзина». ' +
-      'Места значков ты знаешь сама — не проси пользователя «показать» или «тыкнуть»: просто дай команду;');
+      'Место пиши так же полно, как сказал пользователь («в правый верхний угол», а не «вверх»); если он место назвал — не переспрашивай «куда?». ' +
+      'Места значков ты знаешь сама — не проси пользователя «показать» или «тыкнуть»: просто дай команду в [[ ]], не в (( )); ' +
+      'что значок передвинут, говори только после ответа приложения;');
   }
   if (on('pcDelete')) lines.push('[[УДАЛИТЬ ФАЙЛ: номер из поиска или полный путь]] — в корзину и только когда пользователь сам просит удалить; приложение спросит «Да / Нет»;');
   if (on('pcMkdir')) lines.push('[[СОЗДАТЬ ПАПКУ: где | имя]];');
