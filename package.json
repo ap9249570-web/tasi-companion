@@ -1,6 +1,6 @@
 {
   "name": "tasi",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Tasi — ИИ-компаньон для рабочего стола",
   "main": "src/main.js",
   "private": true,

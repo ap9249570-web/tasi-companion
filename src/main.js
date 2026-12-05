@@ -1,10 +1,10 @@
-const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, session, screen, shell, powerMonitor, Notification, desktopCapturer, webContents } = require('electron');
+const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, session, screen, shell, powerMonitor, Notification, webContents } = require('electron');
 const path = require('path');
 const fs = require('fs');
 // Журнал ошибок подключаем первым, чтобы он ловил ошибки и при загрузке остальных модулей.
 require('./core/log').start(app);
 const settingsStore = require('./core/settings');
-const { ChatSession, listNvidiaModels, userGender } = require('./talk/chat');
+const { ChatSession, listNvidiaModels, userGender, renamedNote } = require('./talk/chat');
 const stt = require('./voice/stt');
 const tts = require('./voice/tts');
 const { fixName, fixBrave, addressed, isMishearing } = require('./talk/namefix');
@@ -23,12 +23,13 @@ const desk = require('./pc/desk');
 const { Life } = require('./core/life');
 const incall = require('./senses/incall');
 const winwatch = require('./senses/winwatch');
+const together = require('./senses/together').createTogether();
 
-// Размеры мини-окна: компактное и развёрнутое (с историей переписки).
-const WIDTH = 380;
-const HEIGHT_COMPACT = 230;
-const HEIGHT_EXPANDED = 620;
+// Мини-чат у края экрана. Большое окно (чат и настройки с боковой панелью) занимает весь рабочий стол.
+const WIDTH = 400;
+const HEIGHT_COMPACT = 540;
 const MARGIN = 16;
+let miniBounds = null; // где стоял мини-чат, чтобы вернуть его на место после большого окна
 
 let win = null;
 let tray = null;
@@ -114,15 +115,23 @@ function applyCharacter(s) {
   if (tray) tray.setContextMenu(trayMenu());
 }
 
-// Меняем высоту, сохраняя нижний край окна на месте, и не выходим за экран.
+// Большое окно: весь рабочий стол того экрана, где стоял мини-чат, и не поверх других окон.
+// Мини-чат: прежнее место и размер, поверх всех окон. Не выходим за экран.
 function setExpanded(expanded) {
   if (!win) return;
   const b = win.getBounds();
-  const h = expanded ? HEIGHT_EXPANDED : HEIGHT_COMPACT;
-  const area = screen.getDisplayMatching(b).workArea;
-  let y = b.y + b.height - h;
-  y = Math.max(area.y, Math.min(y, area.y + area.height - h));
-  win.setBounds({ x: b.x, y, width: WIDTH, height: h });
+  if (expanded) {
+    if (b.width === WIDTH) miniBounds = b;
+    win.setAlwaysOnTop(false);
+    win.setBounds(screen.getDisplayMatching(b).workArea);
+    return;
+  }
+  const from = miniBounds || { x: b.x + b.width - WIDTH - MARGIN, y: b.y + b.height - HEIGHT_COMPACT - MARGIN };
+  const area = screen.getDisplayMatching({ ...from, width: WIDTH, height: HEIGHT_COMPACT }).workArea;
+  const x = Math.max(area.x, Math.min(from.x, area.x + area.width - WIDTH));
+  const y = Math.max(area.y, Math.min(from.y, area.y + area.height - HEIGHT_COMPACT));
+  win.setBounds({ x, y, width: WIDTH, height: HEIGHT_COMPACT });
+  win.setAlwaysOnTop(true, 'floating');
 }
 
 function createTray() {
@@ -200,8 +209,8 @@ app.whenReady().then(() => {
     // Невидимое окно постоянных глаз: только картинка нужного экрана, без звука.
     const eyeDisplay = eyes.eyeDisplayFor(wc);
     if (eyeDisplay != null) {
-      return desktopCapturer
-        .getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+      return eyes
+        .screenSources()
         .then((sources) => {
           const src = sources.find((x) => String(x.display_id) === String(eyeDisplay)) || sources[0];
           cb(src ? { video: src } : {});
@@ -209,13 +218,15 @@ app.whenReady().then(() => {
         .catch(() => cb({}));
     }
     if (!hearAllowed(wc)) return cb({});
-    desktopCapturer
-      .getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+    eyes
+      .screenSources()
       .then((sources) => (sources[0] ? cb({ video: sources[0], audio: 'loopback' }) : cb({})))
       .catch(() => cb({}));
   });
 
   createWindow();
+  // Список экранов берём сразу при запуске: потом глаза и слух не стопорят главный поток на первом кадре.
+  eyes.screenSources().catch(() => {});
   try {
     createTray();
   } catch {
@@ -228,11 +239,14 @@ app.whenReady().then(() => {
   applyCharacter(settingsStore.load());
   globalShortcut.register('CommandOrControl+Shift+Space', toggleWindow);
   pc.initTimers(timerFired);
+  pc.warm(); // PowerShell наготове: первое действие на компьютере без задержки на его запуск
 
   // Загружаем голос и распознавание речи заранее, чтобы первый ответ не ждал.
   setTimeout(() => {
-    const voice = settingsStore.load().voice || '';
-    if (voice.startsWith('neural:')) tts.warmUp(voice.slice(7));
+    const { voice = '', voiceUk = '', lang } = settingsStore.load();
+    if (lang !== 'uk' && voice.startsWith('neural:')) tts.warmUp(voice.slice(7));
+    if (lang !== 'ru' && voiceUk.startsWith('neural:')) tts.warmUp(voiceUk.slice(7));
+    stt.setLang(lang);
     stt.warmUp();
     // Своя модель (Ollama): загружаем в видеокарту заранее, иначе первый ответ ждёт загрузку (~5–10 с).
     const s = settingsStore.load();
@@ -295,9 +309,25 @@ ipcMain.handle('settings:save', (_e, next) => {
   if (!clean.apiKey) delete clean.apiKey;
   if (!clean.nvidiaKey) delete clean.nvidiaKey;
   if (!clean.fishKey) delete clean.fishKey;
+  const before = settingsStore.load().lang;
   const s = settingsStore.save(clean);
   applyCharacter(s);
+  if (s.lang !== before) (stt.setLang(s.lang), stt.warmUp());
   return settingsStore.publicView(s);
+});
+
+// Модель распознавания украинского: есть ли она и скачивание по кнопке (прогресс — 'stt:ukProgress').
+ipcMain.handle('stt:ukStatus', () => stt.ukStatus());
+ipcMain.handle('stt:ukDownload', async (e) => {
+  const sender = e.sender;
+  try {
+    await stt.downloadUk((p) => !sender.isDestroyed() && sender.send('stt:ukProgress', p));
+    stt.setLang(settingsStore.load().lang);
+    stt.warmUp();
+    return { ok: true };
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
 });
 
 // Метка движения из ответа ((помахать)) — персонажу.
@@ -305,6 +335,7 @@ const bodyAction = (name) => mascot.send('char:act', name);
 
 ipcMain.handle('chat:send', async (e, text) => {
   const s = settingsStore.load();
+  together.replied(); // смотрим вместе: он ей ответил — можно отзываться как раньше
   if (s.memoryEnabled) s.memory = memory.promptBlock();
   if (life && s.innerLife !== false) {
     life.heard(String(text));
@@ -312,7 +343,7 @@ ipcMain.handle('chat:send', async (e, text) => {
   }
   s.body = mascot.bodyNote();
   if (s.seeEnabled && s.seeAlways) {
-    // Вопрос про экран — сначала свежий кадр под эти слова (своей моделью, не дольше 5 с), потом ответ.
+    // Вопрос про экран — сначала свежий кадр под эти слова (своей моделью, не дольше 8 с), потом ответ.
     if (await eyes.fresh(String(text))) e.sender.send('senses:glanced', ['ЭКРАН'], false);
     s.seenLog = eyes.contextText();
   }
@@ -420,8 +451,7 @@ function renameFromChat(sender, s, arg, userText) {
   return {
     ok: true,
     show: saved.name,
-    text: `имя сохранено: теперь тебя зовут ${saved.name} (раньше — ${old}). На «${saved.name}» ты откликаешься голосом. ` +
-      'Вернуть прежнее имя можно так же, словами, или на вкладке «Персонаж». Ответь пользователю коротко, в своём характере.',
+    text: renamedNote(saved.name, old),
   };
 }
 
@@ -528,10 +558,11 @@ ipcMain.handle('local:remove', (_e, id) => local.remove(String(id)));
 
 // Компаньон заговаривает первым (по таймеру тишины в интерфейсе). Только если пользователь
 // сейчас за компьютером, окно не скрыто и режим это разрешает.
-ipcMain.handle('chat:proactive', async (_e, streak) => {
+ipcMain.handle('chat:proactive', async (_e, streak, kind) => {
   const s = settingsStore.load();
   const view = settingsStore.publicView(s);
   if (!view.ready || s.mode === 'quiet' || s.initiative === 'off') return null;
+  if (kind === 'watch') return watchComment(s);
   if (!win || !win.isVisible()) return null;
   if (powerMonitor.getSystemIdleTime() > 120) return null; // человек отошёл
   if (s.memoryEnabled) s.memory = memory.promptBlock();
@@ -557,6 +588,67 @@ ipcMain.handle('chat:proactive', async (_e, streak) => {
     return null;
   }
 });
+
+// ---- Смотреть вместе (src/senses/together.js) ----
+// Раз в секунду: смотрит ли человек видео и пора ли ей отозваться. Фильм смотрят, не трогая мышь,
+// поэтому здесь, в отличие от обычной инициативы, бездействие до двух часов не мешает. Чат при этом
+// может быть свёрнут: голос всё равно звучит (если включена озвучка).
+let watchAsked = false; // ждём, пока окно чата скажет реплику
+const watchInput = (s) => ({
+  settings: s,
+  fg: winwatch.latest() || eyes.current(),
+  idleSec: powerMonitor.getSystemIdleTime(),
+  eyesAt: eyes.latestAt(),
+  heardAt: hearing.lastHeardAt(),
+  quietMs: hearing.quietMs(),
+});
+setInterval(() => {
+  if (allHidden || watchAsked || !win || win.webContents.isDestroyed()) return;
+  const s = settingsStore.load();
+  if (!settingsStore.publicView(s).ready) return;
+  const step = together.tick(watchInput(s));
+  if (step === 'start') {
+    require('./core/log').write('INFO', 'смотрим вместе: началось видео');
+    mascot.send('char:want', 'sit'); // устраивается поудобнее
+  } else if (step === 'moment') {
+    watchAsked = true;
+    win.webContents.send('watch:moment');
+    setTimeout(() => (watchAsked = false), 60000); // окно чата было занято и не спросило — попробуем позже
+  }
+}, 1000);
+
+async function watchComment(s) {
+  const input = watchInput(s);
+  try {
+    s.body = mascot.bodyNote();
+    if (s.memoryEnabled) s.memory = memory.promptBlock();
+    const fg = input.fg;
+    s.seen = [
+      fg ? `Окно: «${fg.title || fg.proc}» (${fg.proc})${fg.full ? ', во весь экран' : ''}` : '',
+      s.seeEnabled && s.seeAlways && eyes.latestLine() ? `Кадр: ${eyes.latestLine()}` : '',
+      hearing.isOn() && hearing.recentText(90) ? `Из колонок последние полторы минуты (распознано автоматически, бывают ошибки): «${hearing.recentText(90).slice(-700)}»` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const text = await chat.proactive(s, together.ignored(), bodyAction, 'watch');
+    together.said(Boolean(text), input);
+    if (!text) return null;
+    // Реплика готова, а герои снова заговорили — ждём паузу (до 6 с), иначе лучше промолчать.
+    for (let i = 0; i < 30; i++) {
+      const q = hearing.quietMs();
+      if (q == null || q >= require('./senses/together').GAP_MS) return text;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    chat.forgetLast();
+    return null;
+  } catch (err) {
+    console.warn('watch:', err?.message || err);
+    together.said(false, input);
+    return null;
+  } finally {
+    watchAsked = false;
+  }
+}
 
 // ---- Внутренняя жизнь (src/core/life.js) ----
 // Раз в минуту: время идёт (скука, желание поболтать, сонливость по часам), и она решает, чего хочет.
@@ -800,12 +892,17 @@ ipcMain.handle('tts:voices', () => tts.availableVoices());
 // Обычный синтез тоже можно отменить по номеру (компаньона перебили): фразы из очереди тогда не синтезируются.
 const ttsStreams = new Map(); // номер запроса → AbortController
 
+// Язык фразы для Fish Audio и его запасного голоса: украинские буквы или украинский режим.
+const phraseLang = (text, s) => (s.lang === 'uk' || /[іїєґ]/i.test(text) ? 'uk' : 'ru');
+
 ipcMain.handle('tts:speak', async (_e, text, voiceId, rate, reqId) => {
-  const { fishKey, fishVoice } = settingsStore.load();
+  const s = settingsStore.load();
+  const { fishKey, fishVoice } = s;
+  const lang = phraseLang(String(text), s);
   const controller = new AbortController();
   if (reqId != null) ttsStreams.set(reqId, controller);
   try {
-    return await tts.synthesize(String(text).slice(0, 2000), String(voiceId), rate, { fishKey, fishVoice, signal: controller.signal });
+    return await tts.synthesize(String(text).slice(0, 2000), String(voiceId), rate, { fishKey, fishVoice, lang, signal: controller.signal });
   } catch (err) {
     if (controller.signal.aborted) return { cancelled: true }; // отменили, пока фраза ждала очереди
     throw err;
@@ -820,12 +917,13 @@ ipcMain.on('tts:stream', async (e, reqId, text, voiceId, rate) => {
   const controller = new AbortController();
   ttsStreams.set(reqId, controller);
   try {
-    const { fishKey, fishVoice } = settingsStore.load();
+    const s = settingsStore.load();
+    const { fishKey, fishVoice } = s;
     const res = await tts.stream(
       String(text).slice(0, 2000),
       String(voiceId),
       rate,
-      { fishKey, fishVoice },
+      { fishKey, fishVoice, lang: phraseLang(String(text), s) },
       (samples, sampleRate) => send({ samples, sampleRate }),
       controller.signal
     );

@@ -4,18 +4,28 @@ const os = require('os');
 const path = require('path');
 const sherpa = require('sherpa-onnx-node');
 const { modelsDir } = require('../core/models');
+const uktext = require('./uktext');
 
 // Голоса, встроенные в сборку. model — имя папки в models/tts (по умолчанию совпадает с id).
 // «Аниме» — та же Ирина, но выше и живее: модель говорит медленнее, а звук играется быстрее,
 // поэтому голос поднимается на pitch раз, а темп речи остаётся прежним. Места на диске не занимает.
+// Украинские голоса — одна модель Piper на троих (sid — номер диктора). Она читает буквы, а не звуки
+// (chars), поэтому текст для неё готовит uktext.js, а данные произношения espeak ей не нужны.
 const VOICES = [
-  { id: 'irina', name: 'Ирина (женский)' },
-  { id: 'dmitri', name: 'Дмитрий (мужской)' },
-  { id: 'anime', name: 'Аниме (милый женский)', model: 'irina', pitch: 1.3, noiseScale: 0.8 },
+  { id: 'irina', name: 'Ирина (женский)', lang: 'ru' },
+  { id: 'dmitri', name: 'Дмитрий (мужской)', lang: 'ru' },
+  { id: 'anime', name: 'Аниме (милый женский)', model: 'irina', pitch: 1.3, noiseScale: 0.8, lang: 'ru' },
+  { id: 'uk-tetiana', name: 'Тетяна (жіночий)', model: 'ukrainian', sid: 2, chars: true, lang: 'uk' },
+  { id: 'uk-anime', name: 'Аніме (милий жіночий)', model: 'ukrainian', sid: 2, chars: true, pitch: 1.25, lang: 'uk' },
+  { id: 'uk-lada', name: 'Лада (жіночий)', model: 'ukrainian', sid: 0, chars: true, lang: 'uk' },
+  { id: 'uk-mykyta', name: 'Микита (чоловічий)', model: 'ukrainian', sid: 1, chars: true, lang: 'uk' },
 ];
 
-// Голос Microsoft Edge: бесплатный, но работает только через интернет. Без сети говорит Ирина.
-const ONLINE = { id: 'svetlana', name: 'Светлана милая (нужен интернет)', voice: 'ru-RU-SvetlanaNeural', pitch: '+30%', rate: 8, fallback: 'irina' };
+// Голоса Microsoft Edge: бесплатные, но работают только через интернет. Без сети говорит свой голос (fallback).
+const ONLINE = { id: 'svetlana', name: 'Светлана милая (нужен интернет)', voice: 'ru-RU-SvetlanaNeural', pitch: '+30%', rate: 8, fallback: 'irina', lang: 'ru' };
+const ONLINE_UK = { id: 'polina', name: 'Поліна мила (потрібен інтернет)', voice: 'uk-UA-PolinaNeural', pitch: '+25%', rate: 8, fallback: 'uk-tetiana', lang: 'uk' };
+const ONLINES = [ONLINE, ONLINE_UK];
+const onlineById = (id) => ONLINES.find((v) => v.id === id);
 const voiceById = (id) => VOICES.find((v) => v.id === id) || { id };
 const modelOf = (v) => v.model || v.id;
 
@@ -24,7 +34,8 @@ const engines = new Map();
 function availableVoices() {
   const dir = path.join(modelsDir(), 'tts');
   const local = VOICES.filter((v) => fs.existsSync(path.join(dir, modelOf(v), 'model.onnx')));
-  return [...local, ONLINE, FISH].map(({ id, name }) => ({ id, name }));
+  // Fish Audio говорит на обоих языках, его голос — в обоих списках.
+  return [...local, ...ONLINES, FISH].map(({ id, name, lang }) => ({ id, name, lang: lang || 'any' }));
 }
 
 // Fish Audio: самый живой голос, нужен интернет и бесплатный ключ с fish.audio.
@@ -40,7 +51,7 @@ async function fishFetch(url, init) {
   }
 }
 
-async function fishSpeak(text, rate, { fishKey, fishVoice }) {
+async function fishSpeak(text, rate, { fishKey, fishVoice, lang }) {
   if (!fishKey) throw new Error('не задан ключ Fish Audio');
   const res = await fishFetch('https://api.fish.audio/v1/tts', {
     method: 'POST',
@@ -51,7 +62,7 @@ async function fishSpeak(text, rate, { fishKey, fishVoice }) {
       format: 'mp3',
       mp3_bitrate: 64,
       latency: 'balanced',
-      language: 'ru',
+      language: lang === 'uk' ? 'uk' : 'ru',
       prosody: { speed: rate },
     }),
     signal: AbortSignal.timeout(30000),
@@ -84,14 +95,14 @@ async function fishVoices(fishKey, query = '') {
 }
 
 // Скачивает фразу у Microsoft и возвращает mp3. Сервис часто обрывает запись на середине (это приходит как ошибка) — тогда пробуем ещё раз.
-async function edgeSpeak(text, rate) {
+async function edgeSpeak(text, rate, voice = ONLINE) {
   const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
   for (let attempt = 1; ; attempt++) {
     const tts = new MsEdgeTTS();
     try {
-      await tts.setMetadata(ONLINE.voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-      const pct = Math.round((rate * (1 + ONLINE.rate / 100) - 1) * 100);
-      const { audioStream } = tts.toStream(escapeXml(text), { pitch: ONLINE.pitch, rate: `${pct >= 0 ? '+' : ''}${pct}%` });
+      await tts.setMetadata(voice.voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      const pct = Math.round((rate * (1 + voice.rate / 100) - 1) * 100);
+      const { audioStream } = tts.toStream(escapeXml(text), { pitch: voice.pitch, rate: `${pct >= 0 ? '+' : ''}${pct}%` });
       const chunks = [];
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('нет ответа')), 15000);
@@ -126,7 +137,7 @@ function getEngine(id) {
       vits: {
         model: path.join(voiceDir, 'model.onnx'),
         tokens: path.join(voiceDir, 'tokens.txt'),
-        dataDir: path.join(dir, 'espeak-ng-data'),
+        ...(voice.chars ? {} : { dataDir: path.join(dir, 'espeak-ng-data') }),
         ...(voice.noiseScale ? { noiseScale: voice.noiseScale } : {}),
       },
       numThreads: Math.max(1, Math.min(2, os.cpus().length - 1)),
@@ -141,12 +152,13 @@ function getEngine(id) {
 
 // Синтезирует фразу. rate — скорость речи (1 = обычная).
 // Для голосов из интернета возвращает { mp3 }, для остальных — готовые отсчёты звука.
-// Если голос из интернета не ответил, говорит запасной: Fish → Светлана → Ирина. warning — почему.
+// Если голос из интернета не ответил, говорит запасной: Fish → Светлана → Ирина (по-украински Fish → Поліна → Тетяна).
+// opts.lang — язык фразы ('uk' | 'ru'): для Fish Audio и запасного голоса после него. warning — почему.
 // Кэш недавних фраз: короткие ответы вроде «Ага, поняла.» повторяются, и второй раз их не синтезируем.
 const CACHE_MAX = 40;
 const CACHE_TEXT = 120; // длиннее фразы почти не повторяются
 const cache = new Map();
-const cacheKey = (text, voiceId, rate, opts) => `${voiceId}|${rate}|${voiceId === FISH.id ? opts.fishVoice || '' : ''}|${text}`;
+const cacheKey = (text, voiceId, rate, opts) => `${voiceId}|${rate}|${voiceId === FISH.id ? `${opts.fishVoice || ''}|${opts.lang || ''}` : ''}|${text}`;
 function cacheGet(key) {
   const v = cache.get(key);
   if (v) (cache.delete(key), cache.set(key, v)); // свежее — в конец
@@ -190,7 +202,7 @@ async function stream(text, voiceId, rate, opts, onChunk, signal) {
         format: 'pcm',
         sample_rate: FISH_RATE,
         latency: 'balanced',
-        language: 'ru',
+        language: opts.lang === 'uk' ? 'uk' : 'ru',
         prosody: { speed: Math.min(2, Math.max(0.5, Number(rate) || 1)) },
       }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
@@ -235,10 +247,11 @@ async function stream(text, voiceId, rate, opts, onChunk, signal) {
   } catch (err) {
     if (signal?.aborted) return { streamed: true };
     if (sent) return { streamed: true, warning: 'Fish Audio оборвал фразу на середине.' };
-    // Ничего не пришло — дальше как обычно: Светлана, потом Ирина, с подсказкой почему.
+    // Ничего не пришло — дальше как обычно: Светлана (Поліна), потом свой голос, с подсказкой почему.
     if (Date.now() >= fishDownUntil) fishDownUntil = Date.now() + 60000;
-    const res = await synthesizeNow(text, ONLINE.id, rate, opts);
-    return { ...res, warning: `${err.message || err}. ${res.mp3 ? 'Пока говорю Светланой.' : 'Пока говорю Ириной.'}` };
+    const backup = opts.lang === 'uk' ? ONLINE_UK : ONLINE;
+    const res = await synthesizeNow(text, backup.id, rate, opts);
+    return { ...res, warning: `${err.message || err}. Пока говорю ${res.mp3 ? onlineName(backup) : localName(backup.fallback)}.` };
   }
 }
 
@@ -255,42 +268,51 @@ function generate(engine, args, signal) {
   return run;
 }
 
+// Имена в творительном падеже для подсказок «Пока говорю …».
+const onlineName = (v) => (v === ONLINE_UK ? 'Поліною' : 'Светланой');
+const localName = (id) => ({ irina: 'Ириной', 'uk-tetiana': 'Тетяною' })[id] || 'своим голосом';
+
 async function synthesizeNow(text, voiceId, rate = 1, opts = {}) {
   let warning;
   if (voiceId === FISH.id) {
+    const backup = opts.lang === 'uk' ? ONLINE_UK : ONLINE;
     try {
       if (Date.now() < fishDownUntil) throw new Error('');
       return { mp3: await fishSpeak(text, Math.min(2, Math.max(0.5, Number(rate) || 1)), opts) };
     } catch (err) {
       if (Date.now() >= fishDownUntil) {
         fishDownUntil = Date.now() + 60000;
-        warning = `${err.message || err}. Пока говорю Светланой.`;
+        warning = `${err.message || err}. Пока говорю ${onlineName(backup)}.`;
       }
-      voiceId = ONLINE.id;
+      voiceId = backup.id;
     }
   }
-  if (voiceId === ONLINE.id) {
+  const online = onlineById(voiceId);
+  if (online) {
     try {
-      // После неудачи минуту не ждём сеть на каждой фразе, а сразу говорим Ириной.
+      // После неудачи минуту не ждём сеть на каждой фразе, а сразу говорим своим голосом.
       if (Date.now() < onlineDownUntil) throw new Error('нет сети');
-      return { mp3: await edgeSpeak(text, Math.min(2, Math.max(0.5, Number(rate) || 1))), warning };
+      return { mp3: await edgeSpeak(text, Math.min(2, Math.max(0.5, Number(rate) || 1)), online), warning };
     } catch {
       if (Date.now() >= onlineDownUntil) onlineDownUntil = Date.now() + 60000;
-      voiceId = ONLINE.fallback;
+      voiceId = online.fallback;
+      // Светлана (Поліна) тоже не ответила: в подсказке называем голос, которым говорим на самом деле.
+      if (warning) warning = warning.replace(onlineName(online), localName(voiceId));
     }
   }
   const engine = await getEngine(voiceId);
-  const pitch = voiceById(voiceId).pitch || 1;
+  const voice = voiceById(voiceId);
+  const pitch = voice.pitch || 1;
   const speed = Math.min(2, Math.max(0.5, Number(rate) || 1)) / pitch;
+  if (voice.chars) text = uktext.normalize(text);
   // В Electron внешние буферы памяти запрещены, поэтому просим копию данных.
-  const audio = await generate(engine, { text, sid: 0, speed, enableExternalBuffer: false }, opts.signal);
-  // Светлана тоже не ответила: в подсказке называем голос, которым говорим на самом деле.
-  if (warning) warning = warning.replace('Светланой', 'Ириной');
+  const audio = await generate(engine, { text, sid: voice.sid || 0, speed, enableExternalBuffer: false }, opts.signal);
   return { samples: audio.samples, sampleRate: Math.round(audio.sampleRate * pitch), warning };
 }
 
 function warmUp(voiceId) {
-  if (voiceId === ONLINE.id || voiceId === FISH.id) voiceId = ONLINE.fallback;
+  if (voiceId === FISH.id) voiceId = ONLINE.id;
+  if (onlineById(voiceId)) voiceId = onlineById(voiceId).fallback;
   try {
     getEngine(voiceId).catch(() => {});
   } catch {

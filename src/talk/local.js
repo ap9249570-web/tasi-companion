@@ -104,7 +104,11 @@ async function ensureRunning() {
       const exe = ollamaExe();
       if (!exe) return false;
       try {
-        spawn(exe, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        // Без detached: такой сервер остаётся без консоли, и каждый его служебный процесс
+        // (llama-server, проверка видеокарты) открывал своё окно — оно мигало на экране.
+        // С windowsHide у сервера скрытая консоль, её наследуют все его процессы.
+        // Цена: сервер закрывается вместе с Tasi, при следующем запуске она поднимет его снова.
+        spawn(exe, ['serve'], { stdio: 'ignore', windowsHide: true }).unref();
       } catch {
         return false;
       }
@@ -398,4 +402,4 @@ async function warm(settings) {
   }).catch(() => {});
 }
 
-module.exports = { CATALOG, catalog, hardware, fit, pull, cancelPull, remove, stream, complete, warm, ensureRunning };
+module.exports = { CATALOG, catalog, hardware, fit, pull, cancelPull, remove, stream, complete, warm, ensureRunning, ollamaExe };

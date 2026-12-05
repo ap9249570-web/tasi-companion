@@ -17,7 +17,9 @@ const DEFAULTS = {
   userGender: '', // m | f — пол пользователя, понятый по его словам («я понял»); пусто — неизвестно
   autoSpeak: true,
   speechRate: 1.0,
-  voice: 'neural:irina', // neural:<id> — нейросетевой голос, иначе имя голоса Windows
+  lang: 'ru', // язык разговора: ru | uk | auto (оба: отвечает на том языке, на котором к ней обратились)
+  voice: 'neural:irina', // neural:<id> — нейросетевой голос, иначе имя голоса Windows (для русской речи)
+  voiceUk: 'neural:uk-tetiana', // голос для украинской речи, так же
   fishVoice: '', // id голоса из библиотеки Fish Audio (для голоса neural:fish)
   fishVoiceTitle: '',
   provider: '', // claude | nvidia | local; пусто — выбрать автоматически по сохранённому ключу
@@ -44,6 +46,7 @@ const DEFAULTS = {
   hearEnabled: false, // слышать звук компьютера: последние 30 с в памяти, распознаётся локально
   hearAlways: false, // постоянный слух: речь из колонок всё время распознаётся локально, текст 15 мин в памяти
   senseComments: false, // в разговорном режиме иногда самой комментировать экран и звук
+  watchTogether: true, // смотреть вместе: при постоянных глазах или слухе отзывается о видео, которое вы смотрите (src/senses/together.js)
   memoryEnabled: true, // запоминать важное о пользователе между разговорами
   alwaysListen: false, // микрофон всегда включён, отвечать, когда зовут по имени
   bargeIn: true, // можно перебить голосом: начал говорить — она замолкает и слушает (src/renderer/renderer.js, barge)
@@ -128,6 +131,7 @@ function load() {
     s.name = DEFAULTS.name;
   }
   if (!['work', 'quiet', 'chatty'].includes(s.mode)) s.mode = DEFAULTS.mode;
+  if (!['ru', 'uk', 'auto'].includes(s.lang)) s.lang = DEFAULTS.lang;
   if (!['off', 'rare', 'normal', 'often'].includes(s.initiative)) s.initiative = DEFAULTS.initiative;
   if (![0, 30, 60, 120, 300].includes(s.convoSeconds)) s.convoSeconds = DEFAULTS.convoSeconds;
   // Раньше размер выбирали из трёх вариантов.

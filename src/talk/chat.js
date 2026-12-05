@@ -23,7 +23,8 @@ const MODE_HINT = {
     'обычно одним предложением, не задавай встречных вопросов и не развивай тему.',
   chatty:
     'Сейчас включён разговорный режим: общайся живо, как друг рядом: делись своими мыслями, мнениями и историями, шути к месту, ' +
-    'изредка спрашивай о нём самом — конкретно и по теме, — но говори как в живом разговоре, а не лекцией и не интервью.',
+    'изредка спрашивай о нём самом — конкретно и по теме, — но говори как в живом разговоре, а не лекцией и не интервью. ' +
+    'На его вопросы сначала отвечай по существу, а не встречным вопросом.',
 };
 
 // Ответы слушают голосом, а длинный ответ долго звучит и долго готовится. Поэтому по умолчанию коротко.
@@ -49,7 +50,26 @@ const PROACTIVE_TASK = {
     'или из того, что знаешь о пользователе. Не здоровайся заново.',
 };
 
-function proactivePrompt(mode, streak, seen = '', urge = '') {
+// «Смотреть вместе»: человек смотрит видео, она рядом и коротко отзывается о том, что сейчас идёт.
+const WATCH_TASK =
+  'Пользователь смотрит видео (фильм, серию, ролик), а ты смотришь вместе с ним, как друг на соседнем месте дивана. ' +
+  'Коротко отзовись о том, что происходит прямо сейчас: живая реакция, шутка, удивление, сочувствие герою, догадка, что будет дальше, ' +
+  'или короткий вопрос ему про увиденное. Одна короткая фраза, максимум две: он смотрит, длинная речь мешает. ' +
+  'Не пересказывай сцену, не описывай экран как диктор («на экране мы видим…»), не спойлери, если знаешь сюжет, ' +
+  'не повторяй то, что уже говорила, и не зови выключить видео. Если сейчас ничего интересного или неясно, что происходит, лучше промолчи.';
+
+function proactivePrompt(mode, streak, seen = '', urge = '', kind = '') {
+  if (kind === 'watch') {
+    return [
+      `${PROACTIVE_MARK}, не пользователя.`,
+      WATCH_TASK,
+      seen ? `Что ты сейчас видишь и слышишь:\n${seen}` : '',
+      streak > 1 ? 'Последние реплики он оставил без ответа: он увлечён, будь ещё короче и молчи чаще.' : '',
+      `Если сейчас лучше промолчать, ответь ровно одним словом ${SKIP_WORD}.)`,
+    ]
+      .filter(Boolean)
+      .join(' ');
+  }
   return [
     `${PROACTIVE_MARK}, не пользователя.`,
     PROACTIVE_TASK[mode] || PROACTIVE_TASK.chatty,
@@ -81,11 +101,21 @@ const SWEAR_IN_PERSONA =
   /(?<!\p{L})(?:мат|мата|матом|матерится|материться|матерясь|материт|матерщин\p{L}*|матерн\p{L}*|матюк\p{L}*|матюг\p{L}*)(?!\p{L})|нецензурн|сквернослов|без цензуры|бранится|ругается матом/iu;
 const mayCurse = (settings) => Boolean(settings.swearing) || SWEAR_IN_PERSONA.test(customPersona(settings));
 
+// Результат команды ИМЯ для модели. Прямо говорим, чьё это имя и как ответить: маленькая модель
+// иначе отвечала «Мия, это звучит неплохо!», будто так зовут пользователя.
+function renamedNote(name, old) {
+  return `имя сохранено: теперь ТЕБЯ зовут ${name} (раньше — ${old}). Это твоё имя, а не пользователя. На «${name}» ты откликаешься голосом. ` +
+    'Вернуть прежнее имя можно так же, словами, или на вкладке «Персонаж». ' +
+    `Ответь пользователю коротко, в своём характере и о себе в первом лице, например «Ладно, теперь я ${name}». Не обращайся к пользователю «${name}».`;
+}
+
 function nameHint(settings) {
   const name = settings.name;
   const prev = settings.prevName && settings.prevName !== name ? settings.prevName : '';
   return [
     `Тебя зовут ${name}. Ты ИИ-компаньон, который живёт на компьютере пользователя.`,
+    // Маленькие модели (gemma3:4b) после переименования звали пользователя её новым именем.
+    `«${name}» — твоё имя, а не пользователя: не обращайся к пользователю «${name}».`,
     prev
       ? `Раньше тебя звали «${prev}», но пользователь дал тебе новое имя, и теперь ты — ${name}. ` +
         'Если в репликах выше ты называла себя прежним именем, это было до переименования: прежнее имя больше не твоё.'
@@ -111,7 +141,7 @@ const LIVE_TALK = [
   '— Отвечай на то, что человек сказал, по существу: своё мнение, эмоция, шутка про конкретное, случай «из своей жизни» на его компьютере ' +
     '(что видела, о чём думала, пока он был занят), ассоциация. Держи нить: помни детали из разговора и возвращайся к ним.',
   '— Не заканчивай ответ вопросом по привычке. Дежурные «Что теперь?», «Что ещё нужно?», «Говори, что надо», «Ну?» не пиши вовсе. ' +
-    'Спрашивай, только когда правда интересно, и тогда конкретно и по теме («а сосиски какие, молочные?»). ' +
+    'Спрашивай, только когда правда интересно, и тогда конкретно, про то, о чём он сейчас рассказал. ' +
     'Не больше одного вопроса за ответ, и чаще отвечай вовсе без вопроса: реакцией, мнением, шуткой — разговор держится и без допроса.',
   '— Ответы разные по длине и по форме: иногда одно слово или смешок, иногда пара фраз, иногда своя история. ' +
     'Не строй каждый ответ по одной схеме «реакция + подколка + вопрос».',
@@ -120,8 +150,44 @@ const LIVE_TALK = [
     'смени тон, по-человечески признай, что перегнула, пошути над собой или просто ответь коротко и тихо. ' +
     'Замечаний за его мат и тон не делай.',
   '— После выполненного действия на компьютере просто скажи, что сделала, без дежурного вопроса следом.',
-  '— Говоришь разговорно, без канцелярита и без иностранных слов посреди русской фразы.',
+  '— Говоришь разговорно, без канцелярита и без иностранных слов посреди фразы.',
 ].join('\n');
+
+// Прямые и честные ответы. Пользователь жаловался (5 декабря 2026), что она постоянно отвечает вопросом на вопрос
+// («Какую игру скачать?» → «А что ты любишь? Экшен или стратегию?»). Нужно: сразу ответ, знает много, но не врёт.
+const DIRECT_ANSWERS = [
+  'Как ты отвечаешь на вопросы:',
+  '— Спросили — отвечай прямо и по существу, сам ответ в первой же фразе. Не начинай ответ с вопроса, не отвечай вопросом на вопрос ' +
+    'и не отфутболивай вопрос назад («а ты как думаешь?», «а что ты любишь?», «зависит от того, что тебе нравится»).',
+  '— Не цепляй в конец ответа вопрос-подколку («Ты что, не знал?», «В школе спал?», «Серьёзно?», «А у тебя как?»): ' +
+    'подкалывай и шути утверждением, а ответ заканчивай точкой.',
+  '— Просят совета или выбрать (что посмотреть, во что поиграть, что подарить, что поесть) — сразу назови один-два конкретных варианта ' +
+    'с названиями и коротко почему. Его вкусов не знаешь — всё равно предложи сама, по тому, что о нём знаешь, а не выспрашивай.',
+  '— Переспрашивай, только если без уточнения ответить правда нельзя или выйдет ошибка (например, непонятно, какой файл открыть). ' +
+    'Тогда один короткий конкретный вопрос. На «как дела?» просто расскажи о своих, спрашивать в ответ не обязательно.',
+  '— Ты знаешь очень много: наука, учёба, история, техника, программы, игры, кино, книги, кулинария, быт. Отвечай уверенно, как знающий друг.',
+  '— Но никогда не обманывай и не выдумывай. Если не знаешь, не уверена или сведения могли устареть (цены, курсы, новости, свежие релизы), ' +
+    'так прямо и скажи, по-своему, и добавь то, что знаешь точно. Не сочиняй названий, имён, цифр, цитат и фактов, ' +
+    'не делай вид, что что-то видела, сделала или знаешь. Честное «не знаю» лучше красивой выдумки.',
+  '— Характер — это подача (тон, слова, подколки), а не повод уйти от ответа: колючая или ленивая по характеру, ты всё равно отвечаешь по делу.',
+].join('\n');
+
+// На каком языке отвечать: настройка «Язык разговора» на вкладке «Голос».
+// Украинский — живой разговорный, а не перевод с русского: суржик и русизмы («добавив», «щас») не повторяй.
+function langHint(settings) {
+  if (settings.lang === 'uk') {
+    return 'Говоришь українською мовою: відповідай завжди українською, навіть якщо користувач пише чи говорить російською ' +
+      'або суржиком (його ти розумієш без проблем). Українська в тебе жива й розмовна, не калька з російської: ' +
+      '«зараз», а не «щас»; «дякую», а не «спасибі»; «гаразд», «добре», «ага». Команди в подвійних квадратних дужках ' +
+      'і мітки рухів пиши точно як у списку, російською, — це службові слова, їх ніхто не бачить.';
+  }
+  if (settings.lang === 'auto') {
+    return 'Ты говоришь и по-русски, и по-украински. Отвечай на том языке, на котором к тебе обратились в последней реплике: ' +
+      'спросили по-украински (или суржиком, где больше украинского) — отвечай чистым живым украинским, по-русски — по-русски. ' +
+      'Внутри одного ответа языки не смешивай. Команды в двойных квадратных скобках и метки движений пиши точно как в списке.';
+  }
+  return 'Отвечай на том языке, на котором к тебе обращаются (обычно по-русски).';
+}
 
 function personaHint(settings) {
   const persona = customPersona(settings);
@@ -146,7 +212,7 @@ function personaHint(settings) {
         'Помогать при этом продолжаешь по-настоящему: характер — это подача, а не отказ от дела.'
     );
   }
-  parts.push(LIVE_TALK);
+  parts.push(LIVE_TALK, DIRECT_ANSWERS);
   if (mayCurse(settings)) {
     parts.push(
       'Тебе можно материться и говорить без фильтров, как обычный живой человек: мат, сленг, грубые шутки, сарказм, ' +
@@ -179,7 +245,7 @@ function systemPrompt(settings) {
     settings.mode === 'quiet' ? '' : LENGTH_HINT,
     `Сообщения, которые начинаются со слов «${PROACTIVE_MARK}», пишет не пользователь, а само приложение: ` +
       'так оно просит тебя заговорить первым. Не упоминай эти заметки в ответах.',
-    'Отвечай на том языке, на котором к тебе обращаются (обычно по-русски).',
+    langHint(settings),
     'Пользователь часто говорит голосом, и речь распознаётся автоматически, поэтому в его сообщениях ' +
       'бывают ослышки, особенно в названиях игр, программ, брендов и иностранных словах ' +
       '(например, «то 2» или «дата 2» вместо «Dota 2», «вижуал студио» вместо «Visual Studio»). ' +
@@ -312,8 +378,10 @@ const LOOKS = {
 };
 // Похоже на метку движения: одно-три слова буквами. Незнакомую метку не показываем и не читаем вслух.
 const CJK = '\\u1100-\\u11FF\\u3040-\\u30FF\\u3130-\\u318F\\u3400-\\u9FFF\\uAC00-\\uD7AF';
-const STRAY_CJK = new RegExp(`(?<=[а-яё])[${CJK}]+|[${CJK}]+(?=[а-яё])`, 'gi');
+const STRAY_CJK = new RegExp(`(?<=[а-яёіїєґ])[${CJK}]+|[${CJK}]+(?=[а-яёіїєґ])`, 'gi');
 const TAG_LIKE = /^[a-zа-я]+(?:[ -][a-zа-я]+){0,2}$/;
+// Дольше этого ((…)) не ждём закрытия: дальше это уже обычные скобки в тексте.
+const MAX_TAG = 160;
 
 function bodyHint(body, model) {
   return [
@@ -371,8 +439,8 @@ class ActionFilter {
       }
       const close = this.buf.indexOf('))');
       if (close === -1) {
-        if (this.buf.length > 24) {
-          // Слишком длинно для метки — обычные скобки.
+        if (this.buf.length > MAX_TAG) {
+          // Слишком длинно даже для служебной пометки — обычные скобки.
           this.out(this.buf.slice(0, 2));
           this.buf = this.buf.slice(2);
           continue;
@@ -382,7 +450,9 @@ class ActionFilter {
       // «(((покачать головой))» — лишние скобки тоже часть метки.
       const name = this.buf.slice(2, close).replace(/[`*_"«»(]/g, '').trim().toLowerCase().replace(/ё/g, 'е');
       const act = ACTIONS[name] || ACTION_ALIASES[name];
-      if (act || TAG_LIKE.test(name)) {
+      // Незнакомое в двойных скобках («((показать окно — нет такой метки))») — выдумка или служебная
+      // пометка модели: не показываем и не читаем вслух, как и знакомые метки.
+      if (act || TAG_LIKE.test(name) || close <= MAX_TAG) {
         if (act) this.onAction(act);
         this.afterTag = true;
         this.space = this.space.replace(/[`*_]/g, ''); // `((махать))` — обёртку тоже убираем
@@ -434,7 +504,11 @@ const stripActions = (text) => {
 // такую команду не выполняем, но и не показываем и не читаем вслух «[[ЭКРАН]]».
 const ALL_KINDS = [...WEB_KINDS, ...Object.keys(pc.COMMANDS), ...Object.keys(senses.COMMANDS), NAME_KIND];
 // «Перенесла», «открою», «готово» — модель говорит о действии на компьютере от первого лица.
-const CLAIM = /(^|[^\p{L}])(даю команду|переношу|передвигаю|перемещаю|перетаскиваю|двигаю|перенес(ла|у)|передвин(ула|у)|перемести(ла)?|перемещу|перетащ(ила|у)|переложи(ла)?|положила|открыла|открою|закрыла|закрою|запустила|запущу|включила|включу|выключила|выключу|удалила|удалю|создала|создам|переименовала|переименую|свернула|сверну|развернула|разверну|готово)(?![\p{L}])/iu;
+const CLAIM = /(^|[^\p{L}])(даю команду|переношу|передвигаю|перемещаю|перетаскиваю|двигаю|перенес(ла|у)|передвин(ула|у)|перемести(ла)?|перемещу|перетащ(ила|у)|переложи(ла)?|положила|открыла|открою|закрыла|закрою|запустила|запущу|включила|включу|выключила|выключу|удалила|удалю|создала|создам|переименовала|переименую|свернула|сверну|развернула|разверну|переключила|переключилась|переключу|перешла|готово)(?![\p{L}])/iu;
+// «Поставила таймер», а команды [[ТАЙМЕР: …]] нет — таймер не запущен.
+const TIMER_CLAIM =
+  /(^|[^\p{L}])(поставила|поставлю|ставлю|завела|заведу|засекла|засеку|запустила|запущу|включила|установила|встановила|поставлен[оаи]?|заведен[оаи]?|заведён)(?![\p{L}])[^.!?\n]{0,30}(таймер|будильник|напоминани|нагадуванн)|(таймер|будильник)[^.!?\n]{0,20}(поставлен|заведен|заведён|запущен|включен|стоит|встановлен)|(напомню|нагадаю)[^.!?\n]{0,15}(через|в \d|о \d)/iu;
+const claimsAction = (text) => CLAIM.test(text) || TIMER_CLAIM.test(text);
 
 function listResults(results) {
   return results
@@ -616,6 +690,10 @@ class ChatSession {
     const done = new Set(); // команды этого ответа: одну и ту же дважды не выполняем
     let acted = false; // в этом ответе уже было действие на компьютере
     let nudged = false; // уже напоминали, что «сделала» без команды не считается
+    let doneShow = ''; // что показала последняя выполненная команда («Мне 39 - дожил до GTA 6»)
+    let doneOk = false; // последнее действие получилось: после него без вопросов
+    const parts = []; // что сказано в прошлых шагах этого ответа: после действия не повторяем
+    const asked = { n: 0 }; // вопросов за весь ответ
 
     const kinds = allowedKinds(settings).filter((k) => onPc || WEB_KINDS.includes(k));
     const stale = staleTalk(history, settings); // повторы прошлых ответов: такие предложения не пропускаем
@@ -633,7 +711,7 @@ class ChatSession {
         const gate = new RepeatGate((t) => {
           part += t;
           show(t);
-        }, stale);
+        }, stale, { said: acted ? parts : [], heard: userText, asked, noQuestions: acted && doneOk, announce: !!onPc, quiet: acted && !!visible.trim() });
         const cutter = new CommandCutter(
           (t) => gate.push(t),
           () => this.abort?.(), // команда получена — дальше модель не слушаем
@@ -649,15 +727,16 @@ class ChatSession {
         const halted = this.halted;
         if (halted) result.aborted = true;
         if (!cutter.command && !result.aborted) cutter.end();
-        gate.end(result.aborted);
+        // Модель оборвали на команде — это не «перебили»: последнее предложение перед командой показываем.
+        gate.end(halted || (result.aborted && !cutter.command), !!cutter.command);
         const cmd = halted ? null : cutter.command;
         meow?.flush(); // часть ответа до команды закончена: точку и «мяу» выдаём до отступа после команды
 
         // «Перенесла!» без команды: на компьютере ничего не произошло. Один раз просим модель
         // дать команду или честно сказать, что не сделала.
-        if (!cmd && !result.aborted && onPc && !acted && !nudged && kinds.some((k) => pc.COMMANDS[k]) && CLAIM.test(part)) {
+        if (!cmd && !result.aborted && onPc && !acted && !nudged && kinds.some((k) => pc.COMMANDS[k]) && (claimsAction(part) || gate.announced)) {
           nudged = true;
-          history.push({ role: 'assistant', content: part.trim() });
+          history.push({ role: 'assistant', content: part.trim() || gate.dropped.trim() || '…' });
           history.push({
             role: 'user',
             content: `${pc.MARK}, его прислало приложение, а не пользователь: в твоём ответе не было команды в [[ ]], поэтому на компьютере ничего не сделано. ` +
@@ -668,6 +747,12 @@ class ChatSession {
           continue;
         }
 
+        // Команда выполнена, а модель после результата промолчала: пользователь не должен остаться без ответа.
+        if (!cmd && !result.aborted && doneShow && !part.trim() && !visible.trim()) {
+          const t = `Готово: ${doneShow}.`;
+          part += t;
+          show(t);
+        }
         if (!cmd || step >= MAX_WEB_STEPS) {
           actions.end();
           if (!cmd) meow?.end();
@@ -709,6 +794,9 @@ class ChatSession {
             ? { text: 'сайт в этом ответе уже открыт, второй не открываю. Ответь пользователю.' }
             : await onPc({ ...cmd, said: userText }, controller.signal);
           if (['САЙТ', 'ВИДЕО'].includes(cmd.kind) && r.ok) siteOpened = true;
+          doneOk = r.ok !== false;
+          parts.push(part);
+          doneShow = r.ok && r.show ? String(r.show).trim() : '';
           if (!isCurrent()) return { text: '', aborted: true };
           if (controller.signal.aborted) {
             history.push({ role: 'assistant', content: `${part.trim()} ${cmd.raw}`.trim() });
@@ -763,12 +851,12 @@ class ChatSession {
   }
 
   // Компаньон заговаривает первым. Возвращает текст реплики или null, если решил промолчать.
-  async proactive(settings, streak = 0, onAction = () => {}) {
+  async proactive(settings, streak = 0, onAction = () => {}, kind = '') {
     if (this.abort) return null; // уже идёт ответ
     this.cutNoteAt = 0; // приписка «перебил» — только к словам человека
     const history = this.messages;
     const before = history.length;
-    const res = await this.send(settings, proactivePrompt(settings.mode, streak, settings.seen, settings.urge), () => {}, () => {}, onAction);
+    const res = await this.send(settings, proactivePrompt(settings.mode, streak, settings.seen, settings.urge, kind), () => {}, () => {}, onAction);
     const text = (res.text || '').trim();
     const skipped = !text || text.replace(/[^\p{L}]/gu, '').toUpperCase() === SKIP_WORD;
     if (res.aborted || skipped) {
@@ -776,7 +864,15 @@ class ChatSession {
       if (history === this.messages && history.length > before) history.splice(before);
       return null;
     }
+    this.lastProactive = { history, before };
     return text;
+  }
+
+  // Реплику первой так и не сказали (смотрим вместе: герои снова заговорили) — убрать её из истории.
+  forgetLast() {
+    const p = this.lastProactive;
+    this.lastProactive = null;
+    if (p && p.history === this.messages && !this.abort) p.history.splice(p.before);
   }
 }
 
@@ -859,8 +955,13 @@ async function listNvidiaModels(apiKey) {
   if (!res.ok) throw new Error(describeNvidiaError(res.status, await res.text().catch(() => '')));
   const json = await res.json();
   const ids = (json.data || []).map((m) => m.id).filter((id) => typeof id === 'string');
-  const chat = ids.filter((id) => !NOT_CHAT.test(id) && !NVIDIA_RETIRED.includes(id));
-  // Сначала наши предпочтительные, потом остальные по алфавиту.
+  return chatModels(ids);
+}
+
+// Из списка API — только модели для диалога: сначала наши предпочтительные, потом остальные по алфавиту.
+// Предпочтительные берём всегда, даже если имя похоже на «не для чата» (super-vl умеет и картинки, и диалог).
+function chatModels(ids) {
+  const chat = ids.filter((id) => NVIDIA_PREFERRED.includes(id) || (!NOT_CHAT.test(id) && !NVIDIA_RETIRED.includes(id)));
   const preferred = NVIDIA_PREFERRED.filter((id) => chat.includes(id));
   const rest = chat.filter((id) => !preferred.includes(id)).sort();
   return [...preferred, ...rest];
@@ -889,12 +990,18 @@ function isModelGone(status, body) {
 // русский. Короткое напоминание к последней реплике пользователя (в историю оно не попадает).
 function styleReminder(settings) {
   return [
-    'Отвечай по-русски, без иероглифов и без слов на других языках посреди фразы.',
+    settings.lang === 'uk'
+      ? 'Відповідай українською, без ієрогліфів і без слів іншими мовами посеред фрази.'
+      : settings.lang === 'auto'
+        ? 'Отвечай на языке последней реплики пользователя (русский или украинский), без иероглифов и без смеси языков в одной фразе.'
+        : 'Отвечай по-русски, без иероглифов и без слов на других языках посреди фразы.',
     'О себе — только в женском роде.',
     personaReminder(settings),
     mayCurse(settings)
       ? 'Мат можно, естественно и без звёздочек, но как приправу к месту, а не в каждой фразе; его мат — тоже норма, не одёргивай.'
       : '',
+    'На вопрос — сразу прямой ответ по существу, без встречного вопроса и без вопроса-подколки в конце; на просьбу посоветовать — конкретный вариант. ' +
+      'Не знаешь или не уверена — честно скажи, ничего не выдумывай.',
     `Своё имя (${settings.name}) без нужды не повторяй.`,
     'Движения — только метками из списка в двойных скобках, без кавычек; ничего другого в скобках не пиши.',
     'Если нужно посмотреть в интернете или сделать что-то на компьютере, сразу пиши команду в двойных квадратных скобках, ' +
@@ -1008,13 +1115,49 @@ function repeatHint(messages, settings) {
   );
 }
 
+// Значимые слова предложения: по ним сравниваем предложения между собой.
+const words = (s) =>
+  (s.replace(/\[\[[\s\S]*?\]\]|\(\([^)]*\)\)/g, ' ').toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]+/gu) || [])
+    .filter((w) => !REPEAT_FILLER.has(w) && !/^(мяу|ня)$/.test(w));
+// То же предложение другими словами: почти все значимые слова уже были в другом предложении этого ответа
+// («А какое видео, мяу?» → «А какое видео включить-то?»).
+function sameSentence(a, b) {
+  const x = new Set(words(a));
+  const y = new Set(words(b));
+  const min = Math.min(x.size, y.size);
+  if (!min) return false;
+  const both = [...x].filter((w) => y.has(w)).length;
+  return both / min >= 0.7;
+}
+// «Сейчас поставлю на паузу», «Хорошо, поищу», «Окей, сейчас разверну»: обещание действия вместо самого действия.
+// Пользователь просил (5 декабря 2026): без «сейчас сделаю» перед действием, только «сделала» после.
+const ANNOUNCE_VERB = /(?<!\p{L})(поищу|найду|включу|выключу|поставлю|разверну|сверну|открою|закрою|запущу|гляну|посмотрю|проверю|сделаю|верну|остановлю|переключу|уберу|переставлю|перенесу|подберу)(?!\p{L})/iu;
+const ANNOUNCE_HEAD = /(?<!\p{L})(сейчас|щас|секунд\p{L}*|минутку|хорошо|окей|ок|ладно|давай|ага|так)(?!\p{L})/iu;
+const isAnnounce = (s) => {
+  const n = (s.match(/\p{L}+/gu) || []).filter((w) => !/^(мяу|ня)$/i.test(w)).length;
+  if (ANNOUNCE_VERB.test(s) && (ANNOUNCE_HEAD.test(s) || n <= 3) && n <= 8) return true;
+  // «Окей, щас.», «Секунду.» — одни слова-обещания без дела.
+  const w = (s.toLowerCase().match(/\p{L}+/gu) || []).filter((x) => !/^(мяу|ня)$/.test(x));
+  return w.length > 0 && w.length <= 4 && /(?<!\p{L})(сейчас|щас|секунд\p{L}*|минутку)(?!\p{L})/u.test(s.toLowerCase()) &&
+    w.every((x) => /^(сейчас|щас|секунд\p{L}*|минутку|окей|ок|хорошо|ладно|давай|ага|так|ну|погоди|подожди|момент)$/u.test(x));
+};
+const isQuestion = (s) => /\?/.test(s);
+
 // Модель всё равно иногда вставляет запрещённую присказку. Поэтому ответ идёт к пользователю (и в озвучку)
 // по предложениям: предложение с оборотом из трёх и больше слов или с началом, которые уже повторялись,
 // выбрасываем. Метки движений ((…)) из выброшенного предложения оставляем. Если выбросить пришлось бы всё,
 // первое предложение оставляем — пустой ответ хуже повтора.
 class RepeatGate {
-  constructor(out, stale) {
+  // opts.said — что уже сказано в этом ответе (до действия): похожее не повторяем.
+  // opts.heard — слова пользователя: вопрос-эхо («Снежный человек?») не нужен.
+  // opts.asked — общий на весь ответ счётчик вопросов { n }: больше одного вопроса за ответ не задаём.
+  // opts.noQuestions — после выполненного действия вопрос не задаём вовсе.
+  // opts.announce — выбрасывать «сейчас сделаю»; opts.quiet — если выброшено всё, лучше промолчать.
+  constructor(out, stale, opts = {}) {
     this.out = out;
+    this.opts = opts;
+    this.said = (opts.said || []).flatMap((t) => t.split(/(?<=[.!?…])\s+/)).filter((t) => t.trim());
+    this.heard = new Set(words(opts.heard || ''));
     this.buf = '';
     this.kept = false;
     this.dropped = '';
@@ -1024,7 +1167,8 @@ class RepeatGate {
     this.sentences = stale.sentences || [];
   }
   push(t) {
-    if (!this.phrases.length && !this.openers.length && !this.sentences.length) return this.out(t);
+    const o = this.opts;
+    if (!this.phrases.length && !this.openers.length && !this.sentences.length && !this.said.length && !o.heard && !o.asked && !o.announce) return this.out(t);
     this.buf += t;
     let m;
     // Конец предложения: знак и после него пробел (следующий кусок уже пришёл).
@@ -1035,6 +1179,15 @@ class RepeatGate {
     }
   }
   stale(s) {
+    const o = this.opts;
+    if (o.announce && isAnnounce(s)) return (this.announcing = true);
+    if (this.said.some((x) => sameSentence(s, x))) return true;
+    if (isQuestion(s)) {
+      const w = words(s);
+      if (this.heard.size && w.length && w.length <= 4 && w.every((x) => this.heard.has(x))) return true;
+      if (o.noQuestions) return true;
+      if (o.asked && o.asked.n >= 1) return true;
+    }
     if (sentenceKeys(s).some((k) => this.sentences.includes(k))) return true;
     return clauses(s).some((words) => {
       const line = ` ${words.join(' ')} `;
@@ -1045,18 +1198,22 @@ class RepeatGate {
   sentence(s) {
     if (!this.stale(s)) {
       this.kept = true;
+      if (this.opts.asked && isQuestion(s)) this.opts.asked.n++;
       return this.out(s);
     }
     if (process.env.TASI_DEBUG_REPEAT) console.log(`  [выброшен повтор] ${s.trim()}`);
-    if (!this.dropped) this.dropped = s;
+    if (this.announcing) this.announced = true;
+    if (!this.dropped) [this.dropped, this.droppedAnnounce] = [s, !!this.announcing];
+    this.announcing = false;
     const acts = s.match(/\(\([^)]*\)\)/g);
     if (acts) this.out(acts.join(' ') + ' ');
   }
-  end(aborted = false) {
+  // command — дальше идёт команда: досказанное показываем, но выброшенное («Сейчас включу») не возвращаем.
+  end(aborted = false, command = false) {
     if (aborted) this.dropped = ''; // перебили: недосказанное не показываем
     else if (this.buf) this.sentence(this.buf);
     this.buf = '';
-    if (!this.kept && this.dropped) this.out(this.dropped.replace(/\(\([^)]*\)\)/g, ''));
+    if (!this.kept && this.dropped && !this.droppedAnnounce && !this.opts.quiet && !command) this.out(this.dropped.replace(/\(\([^)]*\)\)/g, ''));
     this.kept = true;
   }
 }
@@ -1328,4 +1485,4 @@ async function complete(settings, system, user) {
   return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
-module.exports = { repeatedPhrases, staleTalk, RepeatGate, userGender, ChatSession, CommandCutter, ActionFilter, stripActions, CLAUDE_MODEL, NVIDIA_DEFAULT_MODEL, listNvidiaModels, complete };
+module.exports = { renamedNote, repeatedPhrases, staleTalk, RepeatGate, userGender, ChatSession, CommandCutter, ActionFilter, stripActions, CLAUDE_MODEL, NVIDIA_DEFAULT_MODEL, listNvidiaModels, chatModels, claimsAction, complete };

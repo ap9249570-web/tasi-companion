@@ -14,6 +14,7 @@ const { BrowserWindow, desktopCapturer, nativeImage, screen } = require('electro
 const path = require('path');
 const { spawn } = require('child_process');
 const senses = require('./senses');
+const local = require('../talk/local');
 
 const WIN = process.platform === 'win32';
 const OLLAMA = process.env.TASI_OLLAMA || 'http://127.0.0.1:11434';
@@ -28,17 +29,17 @@ const CLOUD_MIN_GAP_MS = 10000; // и не чаще раза в 10 секунд 
 const SAME_FRAME_REFRESH_MS = 60000; // тот же кадр всё равно пересматриваем раз в минуту
 // В том же окне картинка меняется постоянно (видео, игра): смотрим не чаще раза в 8 секунд, чтобы
 // видеокарта не работала без перерыва. Новое окно — сразу.
-const SAME_WINDOW_MIN_MS = 12000;
+const SAME_WINDOW_MIN_MS = 8000;
 const KEEP_MS = 30 * 60 * 1000;
 // Детектор перемен: раз в секунду отпечаток 64×36, клетка «поменялась», если яркость сдвинулась сильнее CELL.
 const WATCH_MS = 1000;
 const CELL = 14;
 const EVENT_MIN_MS = 6000; // по событию модель смотрит не чаще раза в 6 секунд
-const MOTION_EVERY_MS = 15000; // идёт видео или игра — обновляем описание раз в 15 секунд
+const MOTION_EVERY_MS = 8000; // идёт видео — обновляем описание раз в 8 секунд (в игре — раз в 30)
 const FRAMES_KEEP = 4; // последние кадры для модели (JPEG в памяти, на диск не пишем)
 const FRAMES_MS = 2 * 60 * 1000;
 // Вопрос про экран: тогда перед ответом смотрим свежий кадр. Без \b — с кириллицей он не работает.
-const ABOUT_SCREEN = /(экран|видишь|видно|смотри|посмотр|глянь|погляди|оцени|что это|что тут|что здесь|что там|что происходит|что за |кто это|кто тут|как тебе|на что|это видео|ролик|сцен|катк|игр[аеуыо]|играю|персонаж|картинк|мем|ошибк)/i;
+const ABOUT_SCREEN = /(экран|видишь|видно|смотри|посмотр|глянь|погляди|оцени|что это|что тут|что здесь|что там|что происходит|что за |кто это|кто тут|как тебе|на что|это видео|ролик|сцен|катк|игр[аеуыо]|играю|персонаж|картинк|мем|ошибк|делаю|занят|открыт|прочитай|прочти|написан|текст|вкладк|окн[оаеу]|окошк|сайт|страниц|глянь|сюда|екран|бачиш|подивис|що це|що тут|що там|що відбува|роблю|відкрит|вікн|сторінк)/i;
 
 let hooks = { settings: () => ({}), paused: () => false, onChange: () => {}, onState: () => {} };
 let fg = null; // активное окно: { proc, pid, title, cls, full, x, y, w, h }
@@ -55,6 +56,9 @@ let privateOnScreen = false;
 let privateCheckedAt = 0;
 let engine = { kind: 'none', model: '', ms: 0 }; // local | cloud | none
 let engineCheckedAt = 0;
+let engineWhy = ''; // почему своя модель зрения не смотрит (пусто — смотрит)
+let startTriedAt = 0; // когда последний раз сами запускали Ollama
+const START_RETRY_MS = 60 * 1000;
 let state = { running: false, reason: '' };
 let lastMedia = '';
 let mediaTimer = null;
@@ -198,20 +202,36 @@ async function pollMedia() {
 async function checkEngine(settings) {
   if (Date.now() - engineCheckedAt < 60000 && engine.kind !== 'none') return engine;
   engineCheckedAt = Date.now();
-  try {
-    const res = await fetch(`${OLLAMA}/api/tags`, { signal: AbortSignal.timeout(2000) });
-    const names = ((await res.json()).models || []).map((m) => m.name);
+  let names = await ollamaModels();
+  // Ollama установлена, но не запущена — запускаем сами, как для разговора (не чаще раза в минуту).
+  if (!names && Date.now() - startTriedAt > START_RETRY_MS) {
+    startTriedAt = Date.now();
+    if (await local.ensureRunning().catch(() => false)) names = await ollamaModels();
+  }
+  if (names) {
     const want = settings.eyesModel ? [settings.eyesModel, ...LOCAL_MODELS] : LOCAL_MODELS;
     const model = want.find((m) => !badModels.has(m) && (names.includes(m) || names.includes(`${m}:latest`)));
     if (model) {
       if (engine.kind !== 'local' || engine.model !== model) engine = { kind: 'local', model, ms: 0 };
+      engineWhy = '';
       return engine;
     }
-  } catch {
-    // Ollama не установлена или не запущена
+    engineWhy = 'в Ollama нет скачанной модели зрения (например, gemma3:4b)';
+  } else {
+    engineWhy = local.ollamaExe() ? 'Ollama не запущена, и запустить её не получилось' : 'не установлена Ollama';
   }
   engine = { kind: senses.cloudReady(settings) ? 'cloud' : 'none', model: '', ms: 0 };
   return engine;
+}
+
+async function ollamaModels() {
+  try {
+    const res = await fetch(`${OLLAMA}/api/tags`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return null;
+    return ((await res.json()).models || []).map((m) => m.name);
+  } catch {
+    return null; // Ollama не установлена или не запущена
+  }
 }
 
 const PROMPT =
@@ -272,6 +292,27 @@ async function grab(display, width) {
   const src = sources.find((s) => String(s.display_id) === String(display.id)) || sources[0];
   if (!src || src.thumbnail.isEmpty()) throw new Error('Windows не дал снимок экрана');
   return src.thumbnail;
+}
+
+// Список экранов для потока (обработчик getDisplayMedia). desktopCapturer.getSources держит главный поток
+// ~400 мс на каждый вызов, поэтому список берём один раз и обновляем, только когда меняются мониторы.
+let sourcesCache = null;
+let watchingScreens = false;
+function screenSources() {
+  if (!watchingScreens) {
+    watchingScreens = true;
+    for (const ev of ['display-added', 'display-removed', 'display-metrics-changed']) screen.on(ev, () => (sourcesCache = null));
+  }
+  if (!sourcesCache) {
+    sourcesCache = desktopCapturer
+      .getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+      .then((list) => list.map((s) => ({ id: s.id, name: s.name, display_id: s.display_id })))
+      .catch((err) => {
+        sourcesCache = null;
+        throw err;
+      });
+  }
+  return sourcesCache;
 }
 
 // Кадры готовит невидимое окно (src/eye/eye.html): оно держит поток экрана и само уменьшает
@@ -422,9 +463,9 @@ function remember(key, title, desc, extra = {}) {
 
 // Пользователь что-то сказал. Если это про экран — смотрим свежий кадр под его вопрос (своей моделью),
 // чтобы ответ был про то, что на экране сейчас, а не несколько секунд назад. В игре во весь экран это
-// единственный случай, когда глаза смотрят, и видеокарту сразу освобождаем. Ждём не дольше budget мс:
+// единственный случай, когда глаза смотрят, и видеокарту сразу освобождаем. Ждём не дольше budget мс (первый кадр после загрузки модели ~5 с):
 // не успели — ответ идёт по прежнему описанию, а свежее доберётся к следующей реплике.
-async function fresh(question, budget = 5000) {
+async function fresh(question, budget = 8000) {
   if (!timer || !ABOUT_SCREEN.test(String(question || ''))) return false;
   const s = hooks.settings();
   const why = blocked({ ...s, eyesInGames: true });
@@ -469,10 +510,21 @@ async function fresh(question, budget = 5000) {
 
 // ---------- главный цикл ----------
 
+let stateKey = '';
 function setState(running, reason = '') {
-  if (state.running === running && state.reason === reason) return;
   state = { running, reason };
+  // Сообщаем и о смене движка (облако → своя модель): от этого зависит, честно ли «смотрит постоянно».
+  const key = [running, reason, engine.kind, engine.model, problem()].join('|');
+  if (key === stateKey) return;
+  stateKey = key;
   hooks.onState(status());
+}
+
+// Что мешает смотреть постоянно, хотя глаза включены. Обычные паузы (игра, личное окно, ответ) — не беда.
+function problem() {
+  if (!timer || engine.kind === 'local') return '';
+  if (engine.kind === 'cloud') return `своя модель зрения не работает (${engineWhy}), поэтому смотрю через облако только раз в минуту и при смене окна`;
+  return engineWhy ? `не вижу экран: ${engineWhy}, а облачного ключа нет` : '';
 }
 
 async function tick() {
@@ -489,7 +541,7 @@ async function tick() {
   busy = true;
   try {
     const eng = await checkEngine(s);
-    if (eng.kind === 'none') return setState(false, 'нет модели зрения');
+    if (eng.kind === 'none') return setState(false, `нет модели зрения: ${engineWhy || 'Ollama не отвечает'}`);
     // Раз в 30 секунд — все окна на экране: нет ли где-то сбоку банка или паролей.
     if (Date.now() - privateCheckedAt > 30000) {
       privateCheckedAt = Date.now();
@@ -551,6 +603,7 @@ async function tick() {
   } catch (err) {
     console.warn('eyes:', err?.message || err);
     engineCheckedAt = 0; // перепроверим, жива ли Ollama
+    setState(false, 'не получилось посмотреть, пробую снова');
   } finally {
     busy = false;
   }
@@ -583,6 +636,8 @@ function sync() {
     closeEye();
     eyeBroken = false;
     forget();
+    engineWhy = '';
+    startTriedAt = 0;
     setState(false, 'выключено');
   }
 }
@@ -616,14 +671,16 @@ const ago = (t) => {
 // Текст для системного промпта: что она видит прямо сейчас и что было недавно.
 function contextText() {
   if (!timer) return '';
-  const lines = ['Ты постоянно видишь экран пользователя (он сам это включил): глаза каждую секунду замечают перемены, а описание обновляется по событию.'];
+  const lines = [];
+  if (!state.running) lines.push(`Постоянное зрение включено, но сейчас картинку ты не смотришь: ${state.reason || 'запускаешься'}. Если спросят про экран, честно скажи, что сейчас не видишь, и почему.`);
+  else if (engine.kind === 'cloud') lines.push(`Ты видишь экран пользователя, но не постоянно: ${problem()}. Если спросят, честно так и скажи.`);
+  else lines.push('Ты постоянно видишь экран пользователя (он сам это включил): глаза каждую секунду замечают перемены, а описание обновляется по событию.');
   if (fg) lines.push(`Активное окно сейчас: «${fg.title || fg.proc}» (${fg.proc})${fg.full ? ', во весь экран' : ''}.`);
   if (now) {
-    lines.push(`${now.asked ? 'Ты только что посмотрела на экран под его слова' : 'Что ты видишь'} (${ago(now.at)}): ${now.desc}`);
+    lines.push(`${now.asked ? 'Ты только что посмотрела на экран под его слова' : state.running ? 'Что ты видишь' : 'Последнее, что ты видела'} (${ago(now.at)}): ${now.desc}`);
     if (state.running) lines.push(moving() ? 'На экране сейчас движение (идёт видео или игра).' : 'Экран сейчас спокоен.');
     if (engine.kind === 'local') lines.push('(Это описание от твоего быстрого зрения: оно может путать названия игр и мелкий текст. Заголовок окна точнее.)');
   }
-  else if (state.reason) lines.push(`Картинку сейчас не смотришь: ${state.reason}.`);
   const before = seen.filter((e) => e !== now).slice(-4);
   if (before.length) lines.push('Раньше видела:', ...before.map((e) => `[${hhmm(e.at)}] ${e.title ? e.title + ': ' : ''}${e.desc}`));
   const ev = events.slice(-6);
@@ -649,7 +706,7 @@ function status() {
       : engine.kind === 'cloud'
         ? 'облако (Ollama не найдена): раз в минуту и при смене окна'
         : 'нет модели зрения';
-  return { on: true, running: state.running, text: state.running ? `следит каждую секунду, описывает по событию: ${where}` : `пауза: ${state.reason || '…'}`, engine: engine.kind };
+  return { on: true, running: state.running, text: state.running ? `следит каждую секунду, описывает по событию: ${where}` : `пауза: ${state.reason || '…'}`, engine: engine.kind, problem: problem() };
 }
 
-module.exports = { init, sync, stop, eyeDisplayFor, look, fresh, forget, contextText, latestLine, status, signature, frameDiff, changedShare, checkEngine, askLocal, grab, ABOUT_SCREEN, LOCAL_MODELS };
+module.exports = { init, sync, stop, current: () => fg, latestAt: () => (timer && now ? now.at : 0), eyeDisplayFor, screenSources, look, fresh, forget, contextText, latestLine, status, signature, frameDiff, changedShare, checkEngine, askLocal, grab, ABOUT_SCREEN, LOCAL_MODELS };

@@ -43,8 +43,34 @@
       <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
       <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
       <symbol id="i-lock" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+      <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/></symbol>
+      <symbol id="i-minimize" viewBox="0 0 24 24"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/></symbol>
     </defs>
   </svg>
+
+  <div class="app">
+  <!-- Боковая панель большого окна: разделы, новый разговор, свернуть в мини-чат. В мини-чате скрыта. -->
+  <aside class="sidebar no-drag">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><span class="eye"></span><span class="eye"></span></span>
+      <span class="brand-name">Tasi</span>
+    </div>
+    <button type="button" id="newChatBtn" class="side-new"><svg><use href="#i-new-chat"/></svg><span>Новый разговор</span></button>
+    <nav id="tabs" aria-label="Разделы">
+      <button data-tab="chat" class="active"><svg><use href="#i-chat"/></svg><span>Чат</span></button>
+      <div class="nav-title">Настройки</div>
+      <button data-tab="persona"><svg><use href="#i-smile"/></svg><span>Персонаж</span></button>
+      <button data-tab="voice"><svg><use href="#i-wave"/></svg><span>Голос</span></button>
+      <button data-tab="memory"><svg><use href="#i-brain"/></svg><span>Память</span></button>
+      <button data-tab="ai"><svg><use href="#i-sparkles"/></svg><span>ИИ и интернет</span></button>
+      <button data-tab="pc"><svg><use href="#i-monitor"/></svg><span>Компьютер</span></button>
+      <button data-tab="senses"><svg><use href="#i-eye"/></svg><span>Глаза и уши</span></button>
+    </nav>
+    <div class="side-foot">
+      <button type="button" id="collapseBtn" title="Свернуть в мини-чат"><svg><use href="#i-minimize"/></svg><span>Мини-чат</span></button>
+      <button type="button" id="quitBtn" class="danger"><svg><use href="#i-power"/></svg><span>Выйти из Tasi</span></button>
+    </div>
+  </aside>
 
   <div class="card">
     <header class="drag">
@@ -59,7 +85,7 @@
         <button id="modeBtn" class="icon mode-btn" title="Режим общения" aria-label="Режим общения" aria-haspopup="menu" aria-expanded="false"><svg><use href="#i-mode-chatty"/></svg></button>
         <button id="listenBtn" class="icon listen-btn" title="Всегда слушать (Ctrl+Shift+L)" aria-label="Всегда слушать" aria-pressed="false"><svg><use href="#i-ear-off"/></svg></button>
         <button id="muteBtn" class="icon" title="Озвучка ответов вкл/выкл (Ctrl+Shift+M)" aria-label="Озвучка"><svg><use href="#i-volume"/></svg></button>
-        <button id="expandBtn" class="icon" title="Развернуть меню" aria-label="Развернуть"><svg><use href="#i-chevron-up"/></svg></button>
+        <button id="expandBtn" class="icon" title="Большое окно" aria-label="Большое окно"><svg><use href="#i-maximize"/></svg></button>
         <button id="settingsBtn" class="icon" title="Настройки" aria-label="Настройки"><svg><use href="#i-sliders"/></svg></button>
         <button id="hideBtn" class="icon" title="Скрыть чат (Ctrl+Shift+Space — скрыть всё)" aria-label="Скрыть"><svg><use href="#i-minus"/></svg></button>
       </div>
@@ -152,8 +178,20 @@
         </label>
         <p class="hint">Микрофон включён постоянно, нажимать ничего не нужно. Компаньон откликается, когда зовёте его по имени («<span class="companion-name">Тасси</span>, что такое…»). После этого начинается беседа: можно говорить без имени, пока не скажете «пока» или «хватит» или не помолчите заданное время. Слушает и когда чат скрыт в трей. Микрофон выключается в тихом режиме и кнопкой с ухом. Ctrl+Shift+L или кнопка с ухом вверху.</p>
         <p class="hint">Перебивать голосом: заговорите, пока <span class="companion-name">Тасси</span> отвечает, — она замолчит за доли секунды и выслушает вас. Её собственный голос из колонок её не перебивает. Работает со «Всегда слушать», а после вопроса через кнопку микрофона микрофон остаётся включённым, пока она отвечает. «Стоп» или «подожди» — просто замолчать.</p>
-        <label>Голос
+        <label>Язык разговора · Мова розмови
+          <select name="lang">
+            <option value="ru">Русский</option>
+            <option value="uk">Українська</option>
+            <option value="auto">Оба: отвечает на том языке, на котором спросили</option>
+          </select>
+        </label>
+        <p class="hint" id="ukStatus" hidden></p>
+        <button type="button" class="wide" id="ukDownloadBtn" hidden><svg><use href="#i-download"/></svg><span>Скачать распознавание украинского</span></button>
+        <label class="ru-voice">Голос
           <select name="voice" id="voiceSelect"></select>
+        </label>
+        <label class="uk-voice">Український голос
+          <select name="voiceUk" id="voiceUkSelect"></select>
         </label>
         <div class="fish-box">
           <label><span>Ключ Fish Audio <span class="hint" id="fishKeyHint"></span></span>
@@ -239,11 +277,17 @@
         </div>
       </div>
 
+      <button type="button" id="saveKeyBtn" class="wide primary"><svg><use href="#i-check"/></svg>Сохранить</button>
+      <p class="hint with-icon"><svg><use href="#i-lock"/></svg>Ключи хранятся только на этом компьютере в зашифрованном виде.</p>
+
       <div class="group">
         <label class="row switch"><span>Доступ к интернету</span><input type="checkbox" name="webEnabled" /></label>
       </div>
       <p class="hint with-icon"><svg><use href="#i-globe"/></svg>Компаньон сам решает, когда поискать в интернете: новости, погода, факты, «что такое…». Можно и попросить открыть ссылку. Источники видны под ответом. Поиск бесплатный и без ключей.</p>
+    </section>
 
+    <section class="page" data-page="pc">
+      <h2>Компьютер</h2>
       <div class="group">
         <label class="row switch"><span>Управление компьютером</span><input type="checkbox" name="pcEnabled" /></label>
       </div>
@@ -263,7 +307,10 @@
         <label class="row switch pc-opt ctl-opt" title="Если договорились заняться делом, а вы полезли в YouTube или соцсети, предупредит и через 10 секунд свернёт окно или закроет вкладку"><span>Строгий режим</span><input type="checkbox" name="pcStrict" /></label>
       </div>
       <p class="hint with-icon"><svg><use href="#i-monitor"/></svg>Игривое управление: может закрыть вкладку, свернуть окно, разложить «Загрузки» по папкам, переместить или переименовать файл — только то, что вы разрешили выше. После каждого действия скажет, как вернуть; «верни как было» отменяет последнее. Удалять файлы так она не может, системные папки (Windows, Program Files, AppData) и папку Tasi не трогает. Строгий режим работает, только если вы с ней договорились заняться делом: сначала предупредит и посчитает до 10 — «стоп», клик по ней или возврат к делу отменяют.</p>
+    </section>
 
+    <section class="page" data-page="senses">
+      <h2>Глаза и уши</h2>
       <div class="group">
         <label class="row switch"><span>Видеть экран</span><input type="checkbox" name="seeEnabled" /></label>
         <label class="row switch see-opt" title="Как Gemini Live, но без облака: каждую секунду замечает перемены на экране (смена окна, новая сцена, текст, видео), описывает их своей моделью на видеокарте (Ollama), а на вопрос про экран смотрит свежий кадр"><span>Смотреть постоянно</span><input type="checkbox" name="seeAlways" /></label>
@@ -273,13 +320,9 @@
         <label class="row switch hear-opt" title="Всё время слышит речь из видео, аниме и стримов и помнит её 15 минут. Распознаёт на этом компьютере, звук никуда не уходит"><span>Слушать постоянно</span><input type="checkbox" name="hearAlways" /></label>
         <div class="hint eyes-status" id="hearingStatus" hidden></div>
         <label class="row switch senses-opt"><span>Иногда комментировать самой</span><input type="checkbox" name="senseComments" /></label>
+        <label class="row switch together-opt" title="Когда вы смотрите видео, фильм или аниме (плеер или YouTube, Кинопоиск, Twitch в браузере), она смотрит рядом и иногда коротко отзывается о сцене. Нужны «Смотреть постоянно» или «Слушать постоянно». Не говорит поверх реплик героев, в тихом режиме молчит, как часто — по инициативности на вкладке «Персонаж»"><span>Смотреть видео вместе</span><input type="checkbox" name="watchTogether" /></label>
       </div>
-      <p class="hint with-icon"><svg><use href="#i-eye"/></svg>Глаза: по просьбе («что у меня на экране?», «что за видео?») делает снимок экрана и отдаёт его ИИ со зрением (NVIDIA или Claude), снимок нигде не сохраняется. Если открыт банк, пароли или оплата, снимать не будет. Уши: слышит то, что играет в колонках, распознаёт слова прямо на компьютере и знает название песни или видео из плеера Windows. «Смотреть постоянно»: мгновенно знает, какое окно и вкладка открыты и что играет, а картинку каждые несколько секунд смотрит своя модель на видеокарте, без интернета (нужна бесплатная программа Ollama и модель, например <code>ollama pull qwen3-vl:4b</code>; без неё — облако раз в минуту). Ничего не сохраняет, в играх во весь экран и когда всё скрыто — пауза. «Слушать постоянно»: всё время слышит речь из видео и аниме (распознаёт прямо на компьютере, только куски с речью, процессор занят не больше половины времени) и помнит текст 15 минут, так что можно спросить «что он сейчас сказал?». Свой голос не слышит. Пока включено, в шапке чата горит значок, нажатие выключает. Комментировать сама будет только в разговорном режиме.</p>
-
-      <button type="button" id="saveKeyBtn" class="wide primary"><svg><use href="#i-check"/></svg>Сохранить</button>
-      <p class="hint with-icon"><svg><use href="#i-lock"/></svg>Ключи хранятся только на этом компьютере в зашифрованном виде.</p>
-      <button type="button" id="newChatBtn" class="wide"><svg><use href="#i-new-chat"/></svg>Новый разговор</button>
-      <button type="button" id="quitBtn" class="wide danger"><svg><use href="#i-power"/></svg>Выйти из Tasi</button>
+      <p class="hint with-icon"><svg><use href="#i-eye"/></svg><span>Глаза: по просьбе («что у меня на экране?», «что за видео?») делает снимок экрана и отдаёт его ИИ со зрением (NVIDIA или Claude), снимок нигде не сохраняется. Если открыт банк, пароли или оплата, снимать не будет. Уши: слышит то, что играет в колонках, распознаёт слова прямо на компьютере и знает название песни или видео из плеера Windows. «Смотреть постоянно»: мгновенно знает, какое окно и вкладка открыты и что играет, а картинку каждые несколько секунд смотрит своя модель на видеокарте, без интернета (нужна бесплатная программа Ollama и модель, например <code>ollama pull qwen3-vl:4b</code>; без неё — облако раз в минуту). Ничего не сохраняет, в играх во весь экран и когда всё скрыто — пауза. «Слушать постоянно»: всё время слышит речь из видео и аниме (распознаёт прямо на компьютере, только куски с речью, процессор занят не больше половины времени) и помнит текст 15 минут, так что можно спросить «что он сейчас сказал?». Свой голос не слышит. Пока включено, в шапке чата горит значок, нажатие выключает. Комментировать сама будет только в разговорном режиме.</span></p>
     </section>
 
     <div id="bubble" class="bubble" aria-live="polite"></div>
@@ -289,14 +332,7 @@
       <textarea id="input" rows="1" placeholder="Напишите сообщение…"></textarea>
       <button type="submit" id="sendBtn" class="round accent" title="Отправить (Enter)" aria-label="Отправить"><svg><use href="#i-send"/></svg></button>
     </form>
-
-    <nav id="tabs" class="no-drag">
-      <button data-tab="chat" class="active"><svg><use href="#i-chat"/></svg><span>Чат</span></button>
-      <button data-tab="persona"><svg><use href="#i-smile"/></svg><span>Персонаж</span></button>
-      <button data-tab="voice"><svg><use href="#i-wave"/></svg><span>Голос</span></button>
-      <button data-tab="memory"><svg><use href="#i-brain"/></svg><span>Память</span></button>
-      <button data-tab="ai"><svg><use href="#i-sparkles"/></svg><span>ИИ</span></button>
-    </nav>
+  </div>
   </div>
 
   <script src="lipsync.js"></script>

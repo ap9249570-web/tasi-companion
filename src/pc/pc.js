@@ -12,29 +12,58 @@ const WIN = process.platform === 'win32';
 
 // ---------- запуск PowerShell и программ ----------
 
+// Сам запуск PowerShell на этом ПК занимает ~1.5 с: из-за этого каждое действие подлагивало.
+// Поэтому один процесс держим запущенным заранее (-Command - ждёт скрипт на входе), а скрипт отдаём ему
+// одной строкой в base64. После каждого вызова сразу заводим следующий запасной.
+// Значения (адреса, имена) по-прежнему не попадают в текст скрипта: они идут в $env:… в base64.
+const PS_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '-'];
+let spare = null;
+
+function spawnPs() {
+  const child = spawn('powershell.exe', PS_ARGS, { windowsHide: true });
+  child.on('error', () => {});
+  child.stdin.on('error', () => {});
+  child.dead = false;
+  child.on('exit', () => {
+    child.dead = true;
+    if (spare === child) spare = null;
+  });
+  return child;
+}
+
+function warm() {
+  if (WIN && (!spare || spare.dead)) spare = spawnPs();
+}
+
+const b64 = (s) => Buffer.from(String(s), 'utf8').toString('base64');
+
 function powershell(script, timeout = 15000, env = null) {
   return new Promise((resolve, reject) => {
-    const full = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = "Stop"\n' + require('../core/pstypes').cacheTypes(script);
-    const encoded = Buffer.from(full, 'utf16le').toString('base64');
-    // Командная строка Windows — не больше 32 767 символов. Длинный скрипт (Telegram) туда не влезает
-    // (spawn ENAMETOOLONG), поэтому он идёт через временный .ps1 (UTF-8 с BOM, иначе PowerShell 5 портит кириллицу).
-    let file = null;
-    let args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
-    if (encoded.length > 30000) {
-      file = path.join(os.tmpdir(), `tasi-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.ps1`);
-      fs.writeFileSync(file, '﻿' + full, 'utf8');
-      args = args.concat(['-File', file]);
-    } else {
-      args = args.concat(['-EncodedCommand', encoded]);
-    }
-    execFile(
-      'powershell.exe',
-      args,
-      { windowsHide: true, timeout, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', env: env ? { ...process.env, ...env } : process.env },
-      (err, stdout, stderr) => {
-        if (file) try { fs.rmSync(file, { force: true }); } catch {}
-        err ? reject(new Error(String(stderr || err.message).trim().split('\n')[0])) : resolve(stdout);
-      }
+    const child = spare && !spare.dead ? spare : spawnPs();
+    spare = null;
+    warm();
+    const vars = Object.entries(env || {})
+      .filter(([k]) => /^\w+$/.test(k))
+      .map(([k, v]) => `$env:${k} = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(v)}'))\n`)
+      .join('');
+    const full = '[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = "Stop"\n' + vars + require('../core/pstypes').cacheTypes(script);
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(new Error(`PowerShell не ответил за ${Math.round(timeout / 1000)} с`));
+    }, timeout);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      code === 0 ? resolve(out) : reject(new Error(String(err || `код ${code}`).trim().split('\n')[0]));
+    });
+    child.stdin.end(
+      `$ErrorActionPreference = 'Stop'; try { iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(full)}'))) } ` +
+        'catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }\n'
     );
   });
 }
@@ -170,6 +199,15 @@ async function openApp(arg) {
     return { ok: false, text: `программа «${arg}» не найдена ни в меню «Пуск», ни на рабочем столе. Скажи пользователю, что не нашла, и предложи уточнить название.` };
   }
   const best = found[0];
+  // Программа уже открыта (может, свёрнута): показываем её окно, а не запускаем вторую копию.
+  const shown = await showRunning(best, arg);
+  if (shown) {
+    return {
+      ok: true,
+      show: `${best.title} (уже была открыта)`,
+      text: `«${best.title}» уже была открыта: её окно развёрнуто и выведено вперёд. Готово, запускать заново не нужно.`,
+    };
+  }
   if (best.appId) launch('explorer.exe', [`shell:AppsFolder\\${best.appId}`]);
   else if (best.file) await openPath(best.file);
   else if (best.url) await shell.openExternal(best.url);
@@ -184,6 +222,42 @@ async function openApp(arg) {
       (unsure ? ' Название совпало не точно: скажи пользователю, что именно открыла, и спроси, то ли это.' : '') +
       (others.length ? ` Были ещё похожие: ${others.join(', ')}.` : ''),
   };
+}
+
+// Имена процесса, по которым узнаём уже запущенную программу: exe из ярлыка или AppID и слова названия
+// («Google Chrome» → chrome, «Visual Studio Code» → code). Сравниваем с именем процесса целиком.
+function processNames(app, arg) {
+  const out = new Set();
+  const exe = (p) => p && /\.exe$/i.test(p) && out.add(path.basename(p, path.extname(p)).toLowerCase());
+  exe(app.exe);
+  exe(app.appId);
+  if (app.file && /\.lnk$/i.test(app.file)) {
+    try {
+      exe(shell.readShortcutLink(app.file).target);
+    } catch {}
+  }
+  for (const s of [app.title, ...queryVariants(arg)]) for (const w of norm(s).split(' ')) if (w.length >= 3) out.add(w);
+  // Проводник запущен всегда (это сам рабочий стол), его открываем как обычно.
+  out.delete('explorer');
+  return [...out];
+}
+
+async function showRunning(app, arg) {
+  if (!WIN || app.url) return false;
+  try {
+    const out = await powershell(
+      `${WIN_CS}
+$names = $env:TASI_NAMES -split "\`n" | Where-Object { $_ }
+$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne [int]$env:TASI_PID -and ($names -contains $_.ProcessName.ToLower()) } | Select-Object -First 1
+if ($p) { [TasiWin]::Show($p.MainWindowHandle, 9); $p.ProcessName }`,
+      8000,
+      { TASI_NAMES: processNames(app, arg).join('\n'), TASI_PID: String(process.pid) }
+    );
+    return out.trim() !== '';
+  } catch (err) {
+    console.warn('pc: running app:', err.message);
+    return false;
+  }
 }
 
 // ---------- сайты ----------
@@ -895,9 +969,11 @@ using System.Runtime.InteropServices;
 public static class TasiWin {
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   public static void Show(IntPtr h, int cmd) {
-    ShowWindow(h, cmd);
+    // «Восстановить» (9) у несвёрнутого окна снимает «на весь экран»: такое окно только выводим вперёд.
+    if (cmd != 9 || IsIconic(h)) ShowWindow(h, cmd);
     if (cmd == 6) return;
     // Нажатие Alt разрешает фоновому процессу вывести окно на передний план.
     keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero);
@@ -1017,6 +1093,7 @@ const COMMANDS = {
   ПРИЛОЖЕНИЕ: { run: openApp, label: 'Запускаю' },
   САЙТ: { run: (a) => openSite(a), label: 'Открываю сайт' },
   ВИДЕО: { run: openVideo, label: 'Включаю видео' },
+  ВКЛАДКА: { run: (a) => require('./tabs').switchTab(a), label: 'Вкладка' },
   SPOTIFY: { run: spotify, label: 'Spotify' },
   'НАЙТИ ФАЙЛ': { run: findFiles, label: 'Ищу файлы', play: 'pcFiles' },
   'ОТКРЫТЬ ФАЙЛ': { run: openFile, label: 'Открываю', play: 'pcOpen' },
@@ -1071,11 +1148,13 @@ function hint(settings) {
   const files = play.allowed(settings, 'pcFiles');
   return [
     'Ты умеешь выполнять действия на компьютере пользователя (Windows). Как и с интернетом, напиши одну команду ' +
-      'в двойных квадратных скобках и сразу остановись. Перед командой коротко скажи, что делаешь («Открываю Телеграм.»). Команды:',
-    '[[ПРИЛОЖЕНИЕ: название]] — запустить программу или игру из меню «Пуск» или с рабочего стола. ' +
+      'в двойных квадратных скобках и сразу остановись. Перед командой ничего не говори и не обещай («Сейчас включу», «Хорошо, поищу»): ' +
+      'сразу команда. Когда придёт результат, скажи одной короткой фразой, что сделала («Включила», «Поставила на паузу»), без вопроса следом. Команды:',
+    '[[ПРИЛОЖЕНИЕ: название]] — открыть программу или игру из меню «Пуск» или с рабочего стола; если она уже открыта (даже свёрнута), приложение само развернёт её окно, а не запустит вторую. ' +
       'Пиши название так, как оно называется в Windows, обычно латиницей: Google Chrome, Telegram, Steam, Visual Studio Code, Блокнот, Калькулятор, Параметры;',
     '[[САЙТ: адрес]] — открыть сайт или ссылку в браузере пользователя (youtube.com, vk.com, ссылка на видео); чтобы прочитать страницу самой, есть ОТКРЫТЬ. ' +
       'Если пользователь назвал браузер, допиши его: [[САЙТ: vk.com | Brave]]. «Брейл», «Блейз», «брейня», «Брейн» рядом со словом «браузер» или «открой» — это браузер Brave;',
+    require('./tabs').HINT,
     '[[ВИДЕО: что найти | браузер]] — найти на YouTube и сразу включить конкретный ролик (браузер можно не писать). ' +
       'Пиши тему или автора: [[ВИДЕО: Юджин]], [[ВИДЕО: обзор iPhone 17]]; без темы — [[ВИДЕО: любое]]. «Другое видео», «не то», «ещё одно» — [[ВИДЕО: другое]]: включит другой ролик по тому же запросу;',
     files
@@ -1101,11 +1180,14 @@ function hint(settings) {
       'не ищи в интернете и не открывай сайт Spotify в браузере. «Любимые треки», «мои треки», «мою музыку», «лайкнутые» — это [[SPOTIFY: любимые]]. ' +
       'Если просят просто продолжить или поставить на паузу то, что уже играет, — МЕДИА.',
     'Если просят включить или показать видео, мультик, музыку или клип (и это не Spotify), сразу дай [[ВИДЕО: название или автор]], без ПОИСК: ' +
-      'приложение само найдёт и включит ролик. Не открывай главную или поиск YouTube вместо ролика. Видео ищи на YouTube, если пользователь не назвал другой сайт.',
+      'приложение само найдёт и включит ролик. Не открывай главную или поиск YouTube вместо ролика. Видео ищи на YouTube, если пользователь не назвал другой сайт. ' +
+      'Отвечай коротко. Либо делай, либо спрашивай: не задавай уточняющий вопрос («что включить?») в том же ответе, где даёшь команду. ' +
+      'Просьба без названия («включи какое-то видео», «что-нибудь посмотреть») — выбери сама и сразу включи, не спрашивай, что именно. ' +
+      'Несколько действий в одной просьбе («разверни и включи видео») — сделай их по очереди, командой за командой, без вопросов между ними.',
     'Говори «открыла», «включила», «готово» только после результата команды, где сказано, что действие выполнено. ' +
       'Без команды ничего на компьютере не происходит.',
     'Выключение, сон, перезагрузку и смену темы приложение само покажет пользователю с кнопками «Да» и «Нет» и спросит; ' +
-      'ты не спрашивай отдельно, просто скажи, что собираешься сделать, и дай команду. Если пользователь отказался — ничего не делай.',
+      'ты не спрашивай отдельно, сразу дай команду. Если пользователь отказался — ничего не делай.',
     'Выполняй действие, только когда пользователь явно просит. Если не уверена, что он имел в виду (например, нашлось несколько файлов), ' +
       'спроси. Если не нашла или не получилось — честно так и скажи. Не выдумывай, что сделала то, чего в результате нет.',
     require('./messenger').hint(settings),
@@ -1118,4 +1200,4 @@ function hint(settings) {
 
 const MARK = '(Результат действия на компьютере';
 
-module.exports = { COMMANDS, kinds, run, hint, MARK, powershell, initTimers, parseDuration, parseFileQuery, listApps, findApp, queryVariants, RUNNABLE, fmtDuration, resolvePath, insideHome, norm, knownDir, fmtSize, declined };
+module.exports = { COMMANDS, kinds, run, hint, MARK, powershell, warm, initTimers, parseDuration, parseFileQuery, listApps, findApp, queryVariants, RUNNABLE, fmtDuration, resolvePath, insideHome, norm, knownDir, fmtSize, declined };

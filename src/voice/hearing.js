@@ -28,6 +28,7 @@ let log = []; // { at, text, src }
 let state = { running: false, reason: '' };
 let lastDecodeMs = 0;
 let media = { at: 0, line: '' };
+let voiceAt = 0; // когда в колонках последний раз звучала речь (для «Смотреть вместе»: не говорить поверх героев)
 
 function makeVad() {
   const model = path.join(modelsDir(), 'vad', 'silero_vad.onnx');
@@ -73,7 +74,9 @@ function feed(samples) {
   }
   setState(true);
   vad.acceptWaveform(samples);
+  if (vad.isDetected?.()) voiceAt = Date.now();
   while (!vad.isEmpty()) {
+    voiceAt = Math.max(voiceAt, Date.now() - 500); // конец куска речи (если isDetected нет)
     const seg = vad.front(false);
     vad.pop();
     waiting.push({ at: Date.now() - Math.round((seg.samples.length / RATE) * 1000), samples: seg.samples });
@@ -193,6 +196,14 @@ function latestLine() {
   return t ? `из колонок последние минуты звучало: «${t.slice(-500)}»${media.line ? ` (играет: ${media.line})` : ''}` : '';
 }
 
+// Сколько миллисекунд в колонках нет речи (null — слух выключен или стоит на паузе, не знаем).
+function quietMs() {
+  return on && state.running ? Date.now() - voiceAt : null;
+}
+
+// Когда распознана последняя фраза из колонок (0 — ничего).
+const lastHeardAt = () => log[log.length - 1]?.at || 0;
+
 function status() {
   if (!on) return { on: false, text: 'выключено' };
   if (!state.running) return { on: true, running: false, text: `пауза: ${state.reason || 'нет звука'}` };
@@ -231,4 +242,4 @@ function resetStream() {
   vad?.reset();
 }
 
-module.exports = { init, sync, feed, forget, resetStream, contextText, latestLine, recentText, status, isOn: () => on };
+module.exports = { init, sync, feed, forget, resetStream, contextText, latestLine, recentText, quietMs, lastHeardAt, status, isOn: () => on };

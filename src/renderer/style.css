@@ -156,8 +156,8 @@ main {
   flex-direction: column;
   gap: 8px;
 }
-body.compact main { display: none; }
-body:not(.compact) .bubble { display: none; }
+/* Последняя реплика для старого компактного вида; теперь и в мини-чате видна переписка. */
+.bubble { display: none; }
 
 .bubble {
   flex: 1;
@@ -247,7 +247,7 @@ section.page {
   overflow-y: auto;
   padding: 2px 14px 12px;
 }
-body.compact .page, body.compact #tabs { display: none; }
+body.compact section.page { display: none; }
 body:not([data-tab="chat"]):not(.compact) #composer { display: none; }
 section h2 { margin: 4px 2px 12px; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
 .group {
@@ -340,26 +340,10 @@ button.primary:hover { filter: brightness(1.07); border-color: transparent; back
 button.danger { color: var(--danger); background: transparent; }
 button.danger:hover { background: rgba(255, 107, 125, 0.10); border-color: rgba(255, 107, 125, 0.3); }
 
-/* ---- нижние вкладки ---- */
-#tabs {
-  display: flex;
-  gap: 4px;
-  border-top: 1px solid var(--line);
-  padding: 6px 8px 8px;
-}
-#tabs button {
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  padding: 6px 0 4px;
-  color: var(--faint);
-  border-radius: 12px;
-}
-#tabs button svg { width: 19px; height: 19px; transition: transform .2s var(--ease); }
-#tabs button span { font-size: 10.5px; font-weight: 500; }
-#tabs button:hover { color: var(--text); background: var(--panel); }
-#tabs button.active { color: var(--accent); background: var(--accent-soft); }
-#tabs button.active svg { transform: translateY(-1px); }
+/* ---- боковая панель большого окна ---- */
+.app { height: 100%; display: flex; }
+.sidebar { display: none; }
+.card { flex: 1; min-width: 0; }
 
 /* ---- память ---- */
 .mem-add { display: flex; gap: 6px; margin-bottom: 10px; }
@@ -508,8 +492,97 @@ body.compact .mode-opt > svg:first-child { width: 26px; height: 26px; padding: 5
 body.compact .mode-menu small { display: none; }
 .fish-box { display: none; flex-direction: column; }
 section[data-voice="neural:fish"] .fish-box { display: flex; }
+section[data-lang="ru"] .uk-voice,
+section[data-lang="uk"] .ru-voice,
+#ukDownloadBtn[hidden], #ukStatus[hidden] { display: none; }
 #fishVoiceSelect { margin-bottom: 8px; }
-section.senses-off .senses-opt { opacity: .5; pointer-events: none; }
+section.senses-off .senses-opt, section.senses-off .together-opt { opacity: .5; pointer-events: none; }
 section.see-off .see-opt { opacity: .5; pointer-events: none; }
 section.hear-off .hear-opt { opacity: .5; pointer-events: none; }
 .hint code { font-size: 11px; }
+
+/* ================= большое окно: панель слева, чат или раздел настроек справа ================= */
+body:not(.compact) { padding: 0; }
+body:not(.compact) .drag { -webkit-app-region: no-drag; }
+body:not(.compact) .sidebar {
+  display: flex; flex-direction: column; flex: none;
+  width: 252px; padding: 16px 12px 12px;
+  background: #0e0f13;
+  border-right: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 18px; }
+.brand-mark {
+  width: 28px; height: 28px; border-radius: 9px;
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+}
+.brand-mark .eye { width: 3.5px; height: 7px; border-radius: 2px; }
+.brand-name { font-size: 16px; font-weight: 650; letter-spacing: .01em; }
+.sidebar button {
+  justify-content: flex-start; width: 100%;
+  gap: 11px; padding: 8px 10px; border-radius: 10px;
+  color: var(--muted); font-weight: 500;
+}
+.sidebar button svg { width: 17px; height: 17px; }
+.sidebar button:hover { color: var(--text); background: var(--panel); }
+.sidebar .side-new {
+  color: var(--text); background: var(--panel); border-color: var(--line);
+  margin-bottom: 14px;
+}
+.sidebar .side-new:hover { border-color: var(--line-strong); background: var(--panel-hover); }
+#tabs { display: flex; flex-direction: column; gap: 2px; flex: 1; overflow-y: auto; }
+.nav-title {
+  margin: 14px 10px 6px;
+  font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+  color: var(--faint);
+}
+#tabs button.active { color: var(--text); background: var(--accent-soft); }
+#tabs button.active svg { color: var(--accent); }
+.side-foot { display: flex; flex-direction: column; gap: 2px; padding-top: 10px; border-top: 1px solid var(--line); }
+.sidebar button.danger { color: var(--muted); border-color: transparent; }
+.sidebar button.danger:hover { color: var(--danger); background: rgba(255, 107, 125, 0.10); border-color: transparent; }
+
+body:not(.compact) .card {
+  border: 0; border-radius: 0; box-shadow: none;
+  background: #15161b;
+}
+body:not(.compact) header { padding: 12px 20px; border-bottom: 1px solid var(--line); }
+body:not(.compact) .avatar { width: 34px; height: 34px; gap: 6px; }
+body:not(.compact) #settingsBtn { display: none; }
+body:not(.compact) .actions { gap: 4px; }
+body:not(.compact) button.icon { width: 34px; height: 34px; }
+body:not(.compact) .mode-menu { top: 62px; right: 20px; }
+
+/* Переписка — колонкой по центру, как в чат-приложениях: ответы без пузыря, свои — в пузыре. */
+body:not(.compact) main {
+  padding: 28px max(24px, calc((100% - 760px) / 2)) 16px;
+  gap: 18px;
+  font-size: 14.5px; line-height: 1.6;
+}
+body:not(.compact) .msg { max-width: 100%; }
+body:not(.compact) .msg.me { max-width: 78%; padding: 10px 16px; border-radius: 18px; border-bottom-right-radius: 6px; background: rgba(255, 255, 255, 0.07); }
+body:not(.compact) .msg.bot { padding: 0 2px; background: none; border: 0; border-radius: 0; }
+body:not(.compact) .msg.bot.proactive { padding-left: 12px; border-left: 2px solid rgba(138, 166, 255, 0.45); }
+body:not(.compact) .msg.web { padding: 4px 2px; }
+
+body:not(.compact) form#composer {
+  width: min(760px, calc(100% - 48px));
+  margin: 0 auto 22px;
+  padding: 8px;
+  align-items: flex-end;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--line-strong);
+  border-radius: 22px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+body:not(.compact) form#composer:focus-within { border-color: rgba(138, 166, 255, 0.5); }
+body:not(.compact) #input { background: none; border: 0; padding: 8px 6px; font-size: 14.5px; max-height: 200px; }
+body:not(.compact) #input:focus { background: none; }
+
+/* Разделы настроек — тоже колонкой по центру. */
+body:not(.compact) section.page { padding: 32px max(24px, calc((100% - 680px) / 2)) 48px; }
+body:not(.compact) section h2 { font-size: 24px; margin: 0 2px 20px; }
+body:not(.compact) .group { padding: 16px 16px 4px; border-radius: 14px; }
+body:not(.compact) .hint { font-size: 12.5px; }
+body:not(.compact) button.wide { width: auto; align-self: flex-start; padding: 9px 18px; }
+body:not(.compact) .local-btns { display: flex; flex-wrap: wrap; gap: 8px; }

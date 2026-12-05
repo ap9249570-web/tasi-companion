@@ -92,8 +92,36 @@ function frame() {
   mpp = viewH / H;
   camera.aspect = W / H;
   camera.updateProjectionMatrix();
-  camera.userData.dist = viewH / 2 / Math.tan((camera.fov * Math.PI) / 360);
-  camera.userData.cy = viewH / 2 - modelTop * 0.015;
+  camera.userData.viewH = viewH;
+}
+
+// ---------- руки в кадре ----------
+// Окно уже размаха рук (ширина 0.6 высоты), поэтому вытянутая рука (машет, бросает, потягивается)
+// могла уйти за край окна, и её срезало ровной линией. Каждый кадр смотрим, где кисти и пальцы,
+// и если они у края, камера плавно отъезжает (ноги остаются у нижнего края), а потом возвращается.
+// mpp (метры на пиксель окна) при этом не меняется: окно и мир ходят как прежде, меняется только кадр.
+const FIT_EDGE = 0.93; // кисть держим не ближе этой доли от центра до края окна
+let fit = 1; // во сколько раз кадр сейчас больше обычного
+let reach = [];
+const fitV = new T.Vector3();
+function fitArms(dt) {
+  camera.updateMatrixWorld(); // матрицы камеры этого кадра, а не прошлого рисования
+  let need = 1;
+  for (const node of reach) {
+    node.getWorldPosition(fitV).project(camera);
+    // Проекция сделана при текущем fit; пересчитываем, сколько нужно при fit = 1.
+    need = Math.max(need, (Math.abs(fitV.x) * fit) / FIT_EDGE, ((fitV.y + 1) * fit) / (1 + FIT_EDGE));
+  }
+  if (!Number.isFinite(need)) return;
+  // Отъезжаем сразу (иначе кисть всё-таки срезает),
+  // а возвращаемся медленно, чтобы персонаж не «дышал» размером.
+  fit = need > fit ? Math.min(need, 1.6) : ease(fit, need, 1.5, dt);
+}
+function placeCamera(x, y) {
+  const viewH = camera.userData.viewH * fit;
+  const cy = y + viewH / 2 - modelTop * 0.015; // нижний край кадра на месте при любом fit
+  camera.position.set(x, cy, viewH / 2 / Math.tan((camera.fov * Math.PI) / 360));
+  camera.lookAt(x, cy, 0);
 }
 
 // ---------- модель ----------
@@ -233,6 +261,16 @@ async function loadModel() {
   hipsHeight = bones.hips.getWorldPosition(new T.Vector3()).y || 0.85;
   restHips.copy(bones.hips.position);
   motions = await (await fetch('motions.json')).json();
+  // Запись стойки сдвинута вбок на ~0.17 высоты таза, а жесты записаны от центра. Из-за этого в покое
+  // она стояла не посередине окна, и вытянутая в сторону рука (машет) уходила за край окна. Ставим стойку в центр.
+  const ih = motions.idle.hips;
+  let mid = 0;
+  for (let i = 0; i < ih.length; i += 3) mid += ih[i];
+  mid /= ih.length / 3;
+  for (let i = 0; i < ih.length; i += 3) ih[i] -= mid;
+  reach = ['leftHand', 'rightHand', 'leftLowerArm', 'rightLowerArm', 'leftMiddleDistal', 'rightMiddleDistal', 'leftThumbDistal', 'rightThumbDistal']
+    .map((b) => vrm.humanoid.getRawBoneNode(b))
+    .filter(Boolean);
   CLIP_SPEED = motions.walk.speed * (motions.walk.hipsNorm ? hipsHeight : 1);
   WALK_SPEED = CLIP_SPEED * 0.8;
   addBlush();
@@ -1436,7 +1474,8 @@ function update(dt, now) {
   if (w.stretch > 0.001) {
     const k = w.stretch * stand;
     both('Shoulder', 0, 0, -0.12, k);
-    both('UpperArm', 0.25 * k, 0, -2.7, k);
+    // На полпути руки идут чуть вперёд, а не строго в стороны: размах в стороны шире окна, и кадру пришлось бы сильно отъезжать.
+    both('UpperArm', 0.25 * k, 4 * (1 - k), -2.7, k);
     both('LowerArm', 0, -0.12, 0, k); // от стойки остаётся лёгкий сгиб вперёд, ~8°
     // Запись стойки уступает позе сразу, а не по мере подъёма рук: тогда руки идут ровно через стороны,
     // а не по смешанной дуге между записанной стойкой (там плечо чуть повёрнуто) и позой.
@@ -1737,8 +1776,7 @@ function update(dt, now) {
   const baseY = -pos.y * mpp;
   vrm.scene.position.set(baseX, baseY + bob, 0);
   vrm.scene.rotation.y = facing + (v0 ? Math.PI : 0); // модели VRM 0.x изначально смотрят назад
-  camera.position.set(baseX, baseY + camera.userData.cy, camera.userData.dist);
-  camera.lookAt(baseX, baseY + camera.userData.cy, 0);
+  placeCamera(baseX, baseY);
   sun.position.set(baseX + 0.6, baseY + 1.4, 2);
   sun.target.position.set(baseX, baseY + 0.8, 0);
   lookTarget.position.set(headWorld.x + eye.x * 1.4, headWorld.y + eye.y * 1.4, headWorld.z + 1.4);
@@ -1759,6 +1797,9 @@ function update(dt, now) {
   vrm.update(dt);
   vrm.springBoneManager = springs;
   stepSprings(dt);
+  // Поза этого кадра уже готова: подгоняем кадр под руки сразу, без отставания на кадр.
+  fitArms(dt);
+  placeCamera(baseX, baseY);
 
   // --- сердечки, когда гладят, и «Z», когда спит ---
   const top = headWorld.clone().add(new T.Vector3(0, 0.16, 0));
@@ -2114,6 +2155,9 @@ if (location.search.includes('debug')) {
     expr,
     camera,
     smoothQ,
+    get fit() {
+      return fit;
+    },
   };
 }
 

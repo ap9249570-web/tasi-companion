@@ -192,9 +192,6 @@ function Item-Info($it, $i) {
     if ($f.Current.Name -eq 'Name') { $name = $v; $own = $true }
     elseif ($f.Current.Name -eq 'Type') { $type = $v }
   }
-  # У «Избранного» в поле Name лежит имя самого пользователя, а чат называется по типу.
-  $alt = ''
-  if ($type -in @('Saved Messages', 'Избранное')) { $alt = $name; $name = $type }
   if (-not $name) {
     $parts = $it.Current.Name -split ', '
     if ($parts[0] -in @('Group', 'Channel', 'Bot', 'Группа', 'Канал', 'Бот', 'Supergroup', 'Chat')) { $type = $parts[0]; $parts = $parts[1..($parts.Length)] }
@@ -202,11 +199,11 @@ function Item-Info($it, $i) {
     # У своих чатов после имени идут превью и дата, у глобального поиска — ничего.
     if ($parts.Length -ge 3) { $own = $true }
   }
-  @{ el = $it; i = $i; name = $name; alt = $alt; type = $type; own = $own; x = [int]($r.X + $r.Width / 2); y = [int]($r.Y + $r.Height / 2); top = [int]$r.Y; bottom = [int]($r.Y + $r.Height) }
+  @{ el = $it; i = $i; name = $name; type = $type; own = $own; x = [int]($r.X + $r.Width / 2); y = [int]($r.Y + $r.Height / 2); top = [int]$r.Y; bottom = [int]($r.Y + $r.Height) }
 }
 function Results() {
-  # Список берём только внутри левой колонки (Dialogs::Widget): справа бывает открыта панель «Избранного»
-  # со своим Dialogs::InnerWidget, и тогда любой поиск «находил» только «Saved Messages».
+  # Список берём только внутри левой колонки (Dialogs::Widget): справа бывает открыта ещё одна панель
+  # со своим Dialogs::InnerWidget, и тогда поиск «находил» чаты из неё.
   $d = Find-All $win 'Dialogs::Widget' | Select-Object -First 1
   if (-not $d) { return @() }
   $list = Find-All $d 'Dialogs::InnerWidget' | Select-Object -First 1
@@ -281,7 +278,7 @@ function Open-Target() {
   if (-not $hit) { Clear-Search; return @{ error = 'gone' } }
   Open-Item $hit
   Start-Sleep -Milliseconds 900
-  $ok = @(@($env:TASI_NAME, $hit.alt) | Where-Object { $_ } | ForEach-Object { Norm $_ })
+  $ok = @(Norm $env:TASI_NAME)
   # Telegram меняет заголовок окна не сразу после открытия чата: ждём до 5 секунд.
   for ($w = 0; $w -lt 10 -and (Norm (Open-Chat)) -notin $ok; $w++) { Start-Sleep -Milliseconds 500 }
   if ((Norm (Open-Chat)) -notin $ok) { return @{ error = 'wrongchat'; title = "$(Open-Chat)" + ' / ждала: ' + ($ok -join ', ') + ' / окно: ' + [TasiMsg]::Class($hwnd) } }
@@ -306,16 +303,6 @@ if ($op -eq 'send') {
   $e = @(Open-Target) | Where-Object { $_ -is [hashtable] } | Select-Object -First 1
   if ($e) { Out-Json $e; return }
   $box = Message-Box
-  if (-not $box) {
-    # «Избранное» иногда открывается как просмотр («My Notes») с кнопкой «Open Chat» вместо поля ввода.
-    $btn = $win.FindAll($TS::Descendants, (Cond $AE::ControlTypeProperty ([System.Windows.Automation.ControlType]::Button))) |
-      Where-Object { $_.Current.Name -in @('Open Chat', 'Открыть чат') } | Select-Object -First 1
-    if ($btn) {
-      try { $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {}
-      Start-Sleep -Milliseconds 900
-      $box = Message-Box
-    }
-  }
   if (-not $box) { Out-Json @{ error = 'nobox' }; return }
   if ($env:TASI_DRY) { Out-Json @{ dry = $true; title = (Open-Chat); box = $true }; return }
   $draft = Value-Of $box
@@ -638,7 +625,7 @@ function hint(settings = {}) {
         'Без номера читается чат, который сейчас открыт в программе. Придут последние строки переписки, внизу самые новые. ' +
         'Если просят ответить другу, глянуть, что он написал, или продолжить разговор — сначала прочитай чат этой командой (не ЭКРАН: она описывает картинку и путает текст), ' +
         'потом по последним сообщениям составь ответ и дай НАПИСАТЬ. Не говори, что не можешь читать переписку.'
-      : 'Читать переписку ты сейчас не можешь: для этого нужно включить «Видеть экран» на вкладке «ИИ». Если просят ответить на сообщение друга, скажи это или попроси пересказать, что он написал.',
+      : 'Читать переписку ты сейчас не можешь: для этого нужно включить «Видеть экран» в разделе «Глаза и уши». Если просят ответить на сообщение друга, скажи это или попроси пересказать, что он написал.',
   ].join('\n');
 }
 

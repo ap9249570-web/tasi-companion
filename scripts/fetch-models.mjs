@@ -1,6 +1,7 @@
 // Скачивает модели для встраивания в сборку, чтобы пользователю ничего не нужно было качать:
 //  - распознавание речи: GigaAM v4 (русский и английский, с пунктуацией) для sherpa-onnx;
-//  - голоса: русские нейросетевые голоса Piper (Ирина и Дмитрий);
+//  - голоса: русские нейросетевые голоса Piper (Ирина и Дмитрий) и украинская модель Piper на три голоса
+//    (Тетяна, Лада, Микита; лицензия CC0);
 //  - определение речи: Silero VAD (для режима «Всегда слушать»).
 // Запускается при сборке: npm run fetch-models.
 import { execFileSync } from 'node:child_process';
@@ -20,6 +21,24 @@ const ASR = {
   dir: 'sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28',
 };
 const VOICES = { irina: 'ru_RU-irina-medium', dmitri: 'ru_RU-dmitri-medium' };
+const UK_VOICE = 'uk_UA-ukrainian_tts-medium';
+
+// Украинская модель Piper читает буквы, а не звуки espeak, но sherpa-onnx по её описанию этого не понимает.
+// Дописываем в описание модели (metadata_props, поле 14 формата ONNX), что вход — буквы со служебными
+// метками начала, конца и паузы между буквами, как их ставит сам Piper. Сама модель не меняется.
+function patchCharsModel(src, dst) {
+  const varint = (n) => {
+    const b = [];
+    while (n > 127) (b.push((n & 127) | 128), (n >>>= 7));
+    b.push(n);
+    return Buffer.from(b);
+  };
+  const field = (num, buf) => Buffer.concat([Buffer.from([(num << 3) | 2]), varint(buf.length), buf]);
+  const entry = (k, v) => field(14, Buffer.concat([field(1, Buffer.from(k)), field(2, Buffer.from(v))]));
+  const meta = { frontend: 'characters', add_blank: '1', use_eos_bos: '1', bos_id: '1', eos_id: '2', blank_id: '0', punctuations: '! , . : ; ? —' };
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.writeFileSync(dst, Buffer.concat([fs.readFileSync(src), ...Object.entries(meta).map(([k, v]) => entry(k, v))]));
+}
 
 // Большие файлы с GitHub иногда обрываются на середине — пробуем несколько раз.
 async function download(url, file, attempts = 4) {
@@ -80,6 +99,14 @@ try {
     if (!exists(path.join(ttsDst, 'espeak-ng-data'))) {
       copy(path.join(src, 'espeak-ng-data'), path.join(ttsDst, 'espeak-ng-data'));
     }
+    fs.rmSync(src, { recursive: true, force: true });
+  }
+  if (!exists(path.join(ttsDst, 'ukrainian', 'tokens.txt'))) {
+    await fetchArchive(`tts-models/vits-piper-${UK_VOICE}.tar.bz2`, tmp);
+    const src = path.join(tmp, `vits-piper-${UK_VOICE}`);
+    patchCharsModel(path.join(src, `${UK_VOICE}.onnx`), path.join(ttsDst, 'ukrainian', 'model.onnx'));
+    copy(path.join(src, 'MODEL_CARD'), path.join(ttsDst, 'ukrainian', 'MODEL_CARD'));
+    copy(path.join(src, 'tokens.txt'), path.join(ttsDst, 'ukrainian', 'tokens.txt'));
     fs.rmSync(src, { recursive: true, force: true });
   }
 } finally {

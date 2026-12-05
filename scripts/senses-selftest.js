@@ -1,10 +1,12 @@
 // Проверка глаз и ушей без запуска Tasi: npx electron scripts/senses-selftest.js
 // Делает один снимок экрана и отправляет его ИИ со зрением из настроек Tasi, слушает звук компьютера 6 секунд
 // (включите музыку или видео, чтобы проверить распознавание). Ничего не сохраняет.
-const { app, BrowserWindow, session, desktopCapturer, screen } = require('electron');
+const { app, BrowserWindow, session, screen } = require('electron');
 const path = require('path');
 
 app.setPath('userData', path.join(app.getPath('appData'), 'tasi'));
+// Невидимое окно «очей» закрывается посреди проверки: без этого Electron решает, что окон нет, и выходит до проверки звука.
+app.on('window-all-closed', () => {});
 
 app.whenReady().then(async () => {
   const senses = require('../src/senses/senses');
@@ -38,8 +40,9 @@ app.whenReady().then(async () => {
     const eng = await eyes.checkEngine(settings);
     ok('постоянные глаза: есть модель зрения', eng.kind !== 'none', eng.kind === 'local' ? `своя: ${eng.model}` : eng.kind === 'cloud' ? 'только облако (Ollama не найдена)' : '');
     // Быстрые кадры: невидимое окно держит поток экрана, главный процесс не стопорится.
+    await eyes.screenSources(); // как в Tasi: список экранов берётся при запуске, а не на первом кадре
     session.defaultSession.setDisplayMediaRequestHandler((req, cb) => {
-      desktopCapturer.getSources({ types: ['screen'] }).then((s) => cb(req.audioRequested ? { video: s[0], audio: 'loopback' } : { video: s[0] }));
+      eyes.screenSources().then((s) => cb(req.audioRequested ? { video: s[0], audio: 'loopback' } : { video: s[0] }));
     });
     {
       const display = screen.getPrimaryDisplay();
@@ -79,7 +82,7 @@ app.whenReady().then(async () => {
 
     // Звук компьютера: так же, как в окне чата.
     session.defaultSession.setDisplayMediaRequestHandler((_req, cb) => {
-      desktopCapturer.getSources({ types: ['screen'] }).then((s) => cb({ video: s[0], audio: 'loopback' }));
+      eyes.screenSources().then((s) => cb({ video: s[0], audio: 'loopback' }));
     });
     const w = new BrowserWindow({ show: false, webPreferences: { contextIsolation: false, nodeIntegration: true, backgroundThrottling: false } });
     // Страница из файла, как окно чата: на about:blank захвата нет (navigator.mediaDevices пуст).

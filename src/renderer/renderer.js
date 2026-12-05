@@ -49,7 +49,12 @@ function addMessage(kind, text) {
 
 function setBusy(v) {
   busy = v;
-  sendBtn.disabled = v;
+  syncSendBtn();
+}
+
+// Пока висит карточка «Да / Нет», ↑ отправляет ответ, как и Enter (см. sendLocked).
+function syncSendBtn() {
+  sendBtn.disabled = sendLocked(busy, !!confirmCard.pending);
 }
 
 // ---------- озвучка (TTS) ----------
@@ -57,6 +62,21 @@ function setBusy(v) {
 // Озвучка: нейросетевые голоса (синтез в главном процессе) или системный голос Windows.
 // Голос выбирается в настройках: "neural:<id>" — нейросетевой, иначе — имя системного голоса.
 let neuralVoices = [];
+
+// Язык речи (настройка «Язык разговора»): украинский режим — всегда украинский голос, русский — русский,
+// «оба» — по последнему тексту, где язык виден по буквам (і, ї, є, ґ — украинский; ы, э, ъ, ё — русский).
+// Фраза без таких букв («Так, добре.») говорится голосом того же языка, что и прошлая.
+let speechLangNow = 'ru';
+function speechLang(text = '') {
+  const l = settings?.lang;
+  if (l === 'uk') return 'uk';
+  if (l !== 'auto') return 'ru';
+  if (/[іїєґ]/i.test(text)) speechLangNow = 'uk';
+  else if (/[ыэъё]/i.test(text)) speechLangNow = 'ru';
+  return speechLangNow;
+}
+const voiceSetting = (lang) => (lang === 'uk' ? settings?.voiceUk : settings?.voice) || '';
+
 const audioCtx = new AudioContext();
 // Вся озвучка идёт через ttsBus. С него же снимаем громкость того, что она сейчас говорит:
 // это образец для защиты от эха при перебивании (barge ниже) — свой голос из колонок не должен её перебить.
@@ -83,18 +103,19 @@ const tts = {
   held: false, // перебили: звук остановлен, очередь ждёт, чем кончится проверка (barge)
   startedAt: 0, // когда после тишины зазвучала первая фраза (performance.now())
 
-  neuralId() {
-    const v = settings?.voice || '';
+  neuralId(text = '') {
+    const v = voiceSetting(speechLang(text));
     if (!v.startsWith('neural:')) return null;
     const id = v.slice(7);
     return neuralVoices.some((n) => n.id === id) ? id : null;
   },
 
-  systemVoice() {
+  systemVoice(text = '') {
+    const lang = speechLang(text);
     const voices = speechSynthesis.getVoices();
     return (
-      voices.find((v) => v.name === settings?.voice) ||
-      voices.find((v) => v.lang?.toLowerCase().startsWith('ru')) ||
+      voices.find((v) => v.name === voiceSetting(lang)) ||
+      voices.find((v) => v.lang?.toLowerCase().startsWith(lang)) ||
       null
     );
   },
@@ -140,7 +161,7 @@ const tts = {
       .replace(/[ \t]{2,}/g, ' ')
       .trim();
     if (!/[\p{L}\p{N}]/u.test(t)) return;
-    const id = this.neuralId();
+    const id = this.neuralId(t);
     // Синтез следующей фразы начинается сразу, пока звучит текущая. Fish Audio — потоком.
     const audio = !id ? null : id === 'fish' ? this.stream(t, id) : this.synth(t, id);
     this.queue.push({ text: t, audio, owner });
@@ -294,9 +315,9 @@ const tts = {
 
   speakSystem(text) {
     const u = new SpeechSynthesisUtterance(text);
-    const v = this.systemVoice();
+    const v = this.systemVoice(text);
     if (v) u.voice = v;
-    u.lang = v?.lang || 'ru-RU';
+    u.lang = v?.lang || (speechLang(text) === 'uk' ? 'uk-UA' : 'ru-RU');
     u.rate = Number(settings?.speechRate) || 1;
     const gen = this.generation;
     // После stop() отменённая фраза тоже вызывает onend/onerror — её не считаем, иначе
@@ -420,18 +441,19 @@ window.tasi.onSpeakChunk((reqId, msg) => tts.onChunk(reqId, msg));
 
 // Эмоция персонажа на время фразы — по простым словам-подсказкам в ней.
 // Слово ищем только с начала («ого», но не «много»; «ура», но не «культура»).
-const word = (list) => new RegExp(`(^|[^а-яa-z])(${list})`);
+// Слова и по-русски, и по-украински.
+const word = (list) => new RegExp(`(^|[^а-яіїєґa-z])(${list})`);
 const EMOTIONS = [
-  ['wave', /^(привет|приветик|здравствуй|хай|хей|доброе утро|добрый (день|вечер)|рада (тебя|вас) видеть)/],
-  ['wave', /(^|[^а-я])(пока|до встречи|до завтра|спокойной ночи)[!.)\s]*$/],
-  ['bow', word('спасибо|благодарю|благодарна')],
-  ['happy', word('ура|здорово|отличн|супер|рада?([^а-я]|$)|обожаю|молодец|поздравляю|круто|ха-ха|хаха')],
+  ['wave', /^(привет|приветик|привіт|вітаю|здравствуй|хай|хей|доброе утро|добрий ранок|добрый (день|вечер)|добрий (день|вечір)|рада (тебя|вас|тебе) видеть|рада (тебе|вас) бачити)/],
+  ['wave', /(^|[^а-яіїєґ])(пока|до встречи|до завтра|спокойной ночи|бувай|па-па|до зустрічі|на добраніч|добраніч)[!.)\s]*$/],
+  ['bow', word('спасибо|благодарю|благодарна|дякую|вдячна')],
+  ['happy', word('ура|здорово|отличн|чудов|супер|рада?([^а-яіїєґ]|$)|обожаю|обожнюю|молодец|молодець|поздравляю|вітаю|круто|ха-ха|хаха')],
   ['happy', /[😊😄🥰🎉❤]/u],
-  ['sad', word('жаль|грустн|печальн|к сожалению|извини|прости|сочувствую')],
+  ['sad', word('жаль|шкода|грустн|сумн|печальн|к сожалению|на жаль|извини|прости|вибач|сочувствую|співчуваю')],
   ['sad', /[😢😔😞]/u],
-  ['surprised', word('ого|вау|неужели|ничего себе|не может быть')],
+  ['surprised', word('ого|вау|неужели|невже|ничего себе|нічого собі|не может быть|не може бути')],
   ['surprised', /\?!|!\?|[😮😲]/u],
-  ['angry', word('бесит|возмутительно|безобразие')],
+  ['angry', word('бесит|бісить|возмутительно|безобразие|неподобство')],
 ];
 function emotionOf(text) {
   const t = String(text).toLowerCase().replace(/ё/g, 'е');
@@ -569,9 +591,10 @@ const confirmCard = {
     log.scrollTop = log.scrollHeight;
     // voice — просили голосом: ответа тоже ждём голосом, микрофон откроется сам.
     this.pending = { id, el, voice: replyVoice, reask: 0, heard: '' };
+    syncSendBtn();
     showBubble(`${question} Да или нет?`);
     setStatus('жду «да» или «нет»…');
-    if (!expanded) setExpanded(true);
+    if (document.body.dataset.tab !== 'chat') openTab('chat');
     yesBtn.focus();
     this.say(question);
   },
@@ -631,6 +654,7 @@ const confirmCard = {
     res.textContent = (yes ? 'Вы ответили: да' : 'Отменено') + heard;
     el.appendChild(res);
     this.pending = null;
+    syncSendBtn();
     clearTimeout(this.micTimer);
     setStatus('думает…');
   },
@@ -653,7 +677,7 @@ window.tasi.pc.onTimer((text) => {
 
 // Строгий режим: она заметила, что человек отвлёкся. Предупреждение с отсчётом и кнопкой «Стоп»;
 // отменить можно и словом «стоп» (текстом или голосом, без имени), Esc или кликом по персонажу.
-const FOCUS_STOP = /^(стоп|стой|хватит|не надо|не трогай|отмена|отмени|подожди|погоди|это по делу|я работаю|нет)([\s,.!]|$)/i;
+const FOCUS_STOP = /^(стоп|стой|хватит|досить|не надо|не треба|не трогай|не чіпай|отмена|отмени|скасуй|подожди|погоди|зачекай|почекай|это по делу|це по ділу|я работаю|я працюю|нет|ні)([\s,.!]|$)/i;
 const focusCard = {
   pending: null, // { id, el, timer }
 
@@ -685,7 +709,7 @@ const focusCard = {
       tick();
       el.querySelector('button').addEventListener('click', () => this.cancel());
       this.pending = { id: ev.id, el, timer: setInterval(tick, 250) };
-      if (!expanded) setExpanded(true);
+      if (document.body.dataset.tab !== 'chat') openTab('chat');
     }
     log.scrollTop = log.scrollHeight;
   },
@@ -763,6 +787,7 @@ let lastAsked = ''; // текст последнего вопроса: если 
 async function send(text, viaVoice = false, handsFree = false) {
   text = text.trim();
   if (!text) return;
+  speechLang(text); // «оба языка»: ответ без явных букв скажем голосом языка вопроса
   if (focusCard.pending && FOCUS_STOP.test(text.replace(/^[\s,.!?…-]+/, ''))) {
     if (!viaVoice) {
       input.value = '';
@@ -992,7 +1017,8 @@ const mic = {
 const FOLLOW_UP_MS = 8000; // без беседы: после ответа столько можно продолжать без имени
 // Конец беседы: «пока, Таси», «хватит», «всё, спасибо». Фраза должна целиком быть прощанием,
 // чтобы «хватит ли денег на билет» или «пока не знаю» беседу не заканчивали.
-const GOODBYE = /^(?:(?:ну|ладно|всё|все|ок|окей|давай|спасибо|большое|тогда)[\s,.!-]*)*(?:пока|до свидания|до встречи|до завтра|до связи|спокойной ночи|увидимся|хватит|отбой|конец беседы|можешь не слушать|всё,? спасибо|все,? спасибо)(?:[\s,.!-]*(?:пока|спасибо|большое|всё|все|друг))*[\s,.!?…-]*$/i;
+// По-украински: «бувай», «до побачення», «досить», «все, дякую».
+const GOODBYE = /^(?:(?:ну|ладно|гаразд|всё|все|ок|окей|давай|спасибо|дякую|большое|велике|тогда|тоді)[\s,.!-]*)*(?:пока|бувай|бувайте|па-па|до свидания|до побачення|до встречи|до зустрічі|до завтра|до связи|на зв'язку|спокойной ночи|на добраніч|увидимся|побачимось|побачимося|хватит|досить|отбой|конец беседы|кінець розмови|можешь не слушать|можеш не слухати|всё,? спасибо|все,? спасибо|все,? дякую)(?:[\s,.!-]*(?:пока|бувай|спасибо|дякую|большое|велике|всё|все|друг|друже))*[\s,.!?…-]*$/i;
 const ECHO_TAIL_MS = 500; // после озвучки ещё немного не слушаем: хвост эха
 const OVERLAP_MS = 1500; // речь человека, начатую за столько до конца её озвучки, тоже дослушиваем
 
@@ -1240,8 +1266,10 @@ window.tasi.listen.onHeard((h) => (h.mic && barge.state === 'capture' ? barge.he
 const backchannel = {
   clips: new Map(), // 'голос|скорость|слово' → Promise<AudioBuffer|null>
   WORDS: ['угу', 'ага', 'м-м', 'понимаю', 'м-м, понимаю', 'ого', 'интересно'],
+  WORDS_UK: { понимаю: 'розумію', 'м-м, понимаю': 'м-м, розумію', интересно: 'цікаво' },
 
   clip(word) {
+    if (speechLang() === 'uk') word = this.WORDS_UK[word] || word;
     const id = tts.neuralId(); // системный голос Windows на «угу» звучит неестественно — без реакций
     if (!id) return null;
     const key = `${id}|${settings.speechRate}|${word}`;
@@ -1286,7 +1314,7 @@ setInterval(() => listen.tick(), 1000);
 // 4) через VERIFY_MS начало фразы распознаётся: если слов нет или это её же слова — это было эхо,
 //    и она продолжает с той же фразы. Ответ ИИ и синтез отменяются только после этой проверки,
 //    а звук обрывается сразу.
-const STOP_WORDS = /^(стоп|стой|хватит|замолчи|помолчи|тихо|тише|подожди|погоди|тс+|секунду|минутку)[\s,.!…]*$/i;
+const STOP_WORDS = /^(стоп|стой|хватит|досить|замолчи|замовкни|помолчи|помовч|тихо|тише|тихіше|подожди|погоди|зачекай|почекай|тс+|секунду|секундочку|минутку|хвилинку)[\s,.!…]*$/i;
 
 const dbOf = (x) => {
   let s = 0;
@@ -1823,12 +1851,22 @@ const ears = {
 
 // Что сейчас с постоянными глазами: какая модель смотрит или почему пауза.
 let eyesState = { on: false, text: '' };
+// Глаза включены, но смотреть постоянно не могут (нет Ollama или модели) — говорим об этом прямо в чате.
+let eyesProblem = '';
+function noteEyesProblem(st) {
+  const p = (st.on && st.problem) || '';
+  if (p && p !== eyesProblem) addNote('eye', `Глаза: ${p}.`);
+  else if (!p && eyesProblem && st.on && st.engine === 'local') addNote('eye', 'Глаза снова смотрят постоянно.');
+  eyesProblem = p;
+}
 window.tasi.ears.onEyesStatus((st) => {
   eyesState = st;
+  noteEyesProblem(st);
   renderSenses();
 });
 window.tasi.ears.eyesStatus().then((st) => {
   eyesState = st;
+  noteEyesProblem(st);
   if (settings) renderSenses();
 });
 
@@ -1985,19 +2023,23 @@ $('newChatBtn').addEventListener('click', async () => {
   openTab('chat');
 });
 
-// ---------- компактный / развёрнутый вид и вкладки меню ----------
+// ---------- мини-чат / большое окно и разделы ----------
 
+// Мини-чат — маленькое окно с перепиской у края экрана. Большое окно — на весь экран,
+// слева панель с разделами (чат и настройки). Переключаются кнопкой в шапке и «Мини-чат» на панели.
 let expanded = false;
 async function setExpanded(v) {
   expanded = v;
   await window.tasi.expand(v);
   document.body.classList.toggle('compact', !v);
-  setIcon($('expandBtn'), v ? 'chevron-down' : 'chevron-up');
-  $('expandBtn').title = v ? 'Свернуть' : 'Развернуть меню';
+  setIcon($('expandBtn'), v ? 'minimize' : 'maximize');
+  $('expandBtn').title = v ? 'Свернуть в мини-чат' : 'Большое окно';
+  $('expandBtn').setAttribute('aria-label', $('expandBtn').title);
   if (!v) openTab('chat');
   log.scrollTop = log.scrollHeight;
 }
 $('expandBtn').addEventListener('click', () => setExpanded(!expanded));
+$('collapseBtn').addEventListener('click', () => setExpanded(false));
 
 function openTab(name) {
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.dataset.page === name));
@@ -2025,30 +2067,81 @@ $('settingsBtn').addEventListener('click', async () => {
 const personaPage = document.querySelector('[data-page="persona"]');
 const voicePage = document.querySelector('[data-page="voice"]');
 const aiPage = document.querySelector('[data-page="ai"]');
-const field = (page, name) => page.querySelector(`[name="${name}"]`);
+const sensesPage = document.querySelector('[data-page="senses"]');
+// Имена полей во всех разделах разные, поэтому поле ищем по имени в любом разделе:
+// «ИИ», «Компьютер» и «Глаза и уши» — отдельные страницы, а код обращается к ним через aiPage.
+const field = (_page, name) => document.querySelector(`section [name="${name}"]`);
 
-function fillVoices() {
-  const sel = $('voiceSelect');
+// Два списка: голос для русской речи и для украинской. В каждом — свои нейросетевые голоса и Fish Audio.
+function fillVoiceSelect(sel, lang, value) {
   sel.innerHTML = '';
-  if (neuralVoices.length) {
+  const mine = neuralVoices.filter((v) => v.lang === lang || v.lang === 'any' || !v.lang);
+  if (mine.length) {
     const g = document.createElement('optgroup');
-    g.label = 'Нейросетевые (без интернета)';
-    neuralVoices.forEach((v) => g.appendChild(new Option(v.name, `neural:${v.id}`)));
+    g.label = 'Нейросетевые';
+    mine.forEach((v) => g.appendChild(new Option(v.name, `neural:${v.id}`)));
     sel.appendChild(g);
   }
   const sys = document.createElement('optgroup');
   sys.label = 'Голоса Windows';
-  sys.appendChild(new Option('Системный (русский, если есть)', ''));
+  sys.appendChild(new Option(lang === 'uk' ? 'Системний (український, якщо є)' : 'Системный (русский, если есть)', ''));
   speechSynthesis
     .getVoices()
     .slice()
-    .sort((a, b) => (b.lang.startsWith('ru') ? 1 : 0) - (a.lang.startsWith('ru') ? 1 : 0))
+    .sort((a, b) => (b.lang.startsWith(lang) ? 1 : 0) - (a.lang.startsWith(lang) ? 1 : 0))
     .forEach((v) => sys.appendChild(new Option(`${v.name} (${v.lang})`, v.name)));
   sel.appendChild(sys);
-  sel.value = settings?.voice ?? '';
-  if (sel.value !== (settings?.voice ?? '')) sel.value = neuralVoices[0] ? `neural:${neuralVoices[0].id}` : '';
+  sel.value = value ?? '';
+  if (sel.value !== (value ?? '')) sel.value = mine[0] ? `neural:${mine[0].id}` : '';
+}
+function fillVoices() {
+  fillVoiceSelect($('voiceSelect'), 'ru', settings?.voice);
+  fillVoiceSelect($('voiceUkSelect'), 'uk', settings?.voiceUk);
 }
 speechSynthesis.onvoiceschanged = fillVoices;
+
+// Блок Fish Audio виден, если Fish выбран для языка, на котором она сейчас говорит.
+function syncVoicePage() {
+  const lang = settings.lang || 'ru';
+  voicePage.dataset.lang = lang;
+  const used = lang === 'uk' ? [settings.voiceUk] : lang === 'auto' ? [settings.voice, settings.voiceUk] : [settings.voice];
+  voicePage.dataset.voice = used.includes('neural:fish') ? 'neural:fish' : settings.voice;
+  syncUk();
+}
+
+// Распознавание украинского: модель скачивается по кнопке, один раз.
+let ukDownloading = false;
+async function syncUk(status) {
+  const st = status || (await window.tasi.ukStatus().catch(() => null));
+  if (!st) return;
+  const need = (settings.lang || 'ru') !== 'ru';
+  const btn = $('ukDownloadBtn');
+  btn.hidden = !need || st.ready;
+  btn.disabled = ukDownloading || st.downloading;
+  if (!btn.disabled) btn.querySelector('span').textContent = `Скачать распознавание украинского (${st.sizeMb} МБ)`;
+  $('ukStatus').hidden = !need;
+  if (!ukDownloading) {
+    $('ukStatus').textContent = st.ready
+      ? 'Українську мову розпізнаю на комп’ютері (Parakeet від NVIDIA), звук нікуди не йде. Російську теж розумію.'
+      : 'Чтобы она понимала украинскую речь, нужна отдельная модель распознавания: скачивается один раз, потом работает без интернета. Пока её нет, речь распознаётся как русская.';
+  }
+}
+window.tasi.onUkProgress(({ done, total }) => {
+  if (!ukDownloading) return;
+  const btn = $('ukDownloadBtn');
+  btn.querySelector('span').textContent = `Скачиваю… ${Math.floor((done / total) * 100)}%`;
+});
+$('ukDownloadBtn').addEventListener('click', async () => {
+  if (ukDownloading) return;
+  ukDownloading = true;
+  syncUk();
+  $('ukStatus').textContent = 'Скачиваю модель распознавания украинского. Можно пользоваться Tasi дальше.';
+  const res = await window.tasi.ukDownload();
+  ukDownloading = false;
+  if (res?.error) $('ukStatus').textContent = `Не получилось: ${res.error}. Попробуйте ещё раз.`;
+  else addNote('ear', 'Готово: теперь я розумію українську.');
+  syncUk();
+});
 
 function fillForms() {
   field(personaPage, 'name').value = settings.name;
@@ -2077,7 +2170,8 @@ function fillForms() {
   $('keyHint').textContent = settings.hasApiKey ? '(ключ сохранён)' : '(не задан)';
   $('nvidiaKeyHint').textContent = settings.hasNvidiaKey ? '(ключ сохранён)' : '(не задан)';
   $('fishKeyHint').textContent = settings.hasFishKey ? '(ключ сохранён)' : '(не задан)';
-  voicePage.dataset.voice = settings.voice;
+  field(voicePage, 'lang').value = settings.lang || 'ru';
+  syncVoicePage();
   if (!$('fishVoiceSelect').options.length) setFishOptions([]);
   field(aiPage, 'provider').value = settings.provider;
   aiPage.dataset.provider = settings.provider;
@@ -2092,11 +2186,12 @@ function fillForms() {
   field(aiPage, 'hearEnabled').checked = Boolean(settings.hearEnabled);
   field(aiPage, 'seeAlways').checked = Boolean(settings.seeAlways);
   field(aiPage, 'hearAlways').checked = Boolean(settings.hearAlways);
-  aiPage.classList.toggle('hear-off', !settings.hearEnabled);
+  sensesPage.classList.toggle('hear-off', !settings.hearEnabled);
   field(aiPage, 'eyesInGames').checked = Boolean(settings.eyesInGames);
-  aiPage.classList.toggle('see-off', !settings.seeEnabled);
+  sensesPage.classList.toggle('see-off', !settings.seeEnabled);
   field(aiPage, 'senseComments').checked = Boolean(settings.senseComments);
-  aiPage.classList.toggle('senses-off', !settings.seeEnabled && !settings.hearEnabled);
+  field(aiPage, 'watchTogether').checked = settings.watchTogether !== false;
+  sensesPage.classList.toggle('senses-off', !settings.seeEnabled && !settings.hearEnabled);
   field(memoryPage, 'memoryEnabled').checked = settings.memoryEnabled !== false;
   memoryPage.classList.toggle('memory-off', settings.memoryEnabled === false);
 }
@@ -2197,14 +2292,29 @@ for (const name of ['seeEnabled', 'seeAlways', 'hearEnabled', 'hearAlways']) {
 }
 field(aiPage, 'eyesInGames').addEventListener('change', (e) => saveSettings({ eyesInGames: e.target.checked }));
 field(aiPage, 'senseComments').addEventListener('change', (e) => saveSettings({ senseComments: e.target.checked }));
+field(aiPage, 'watchTogether').addEventListener('change', (e) => saveSettings({ watchTogether: e.target.checked }));
 field(voicePage, 'convoSeconds').addEventListener('change', (e) => {
   saveSettings({ convoSeconds: Number(e.target.value) });
   if (!Number(e.target.value)) listen.endConvo();
 });
 field(voicePage, 'voice').addEventListener('change', (e) => {
   tts.stop();
-  voicePage.dataset.voice = e.target.value;
+  settings.voice = e.target.value;
+  syncVoicePage();
   saveSettings({ voice: e.target.value });
+});
+field(voicePage, 'voiceUk').addEventListener('change', (e) => {
+  tts.stop();
+  settings.voiceUk = e.target.value;
+  syncVoicePage();
+  saveSettings({ voiceUk: e.target.value });
+});
+field(voicePage, 'lang').addEventListener('change', (e) => {
+  tts.stop();
+  settings.lang = e.target.value;
+  speechLangNow = e.target.value === 'uk' ? 'uk' : 'ru';
+  syncVoicePage();
+  saveSettings({ lang: e.target.value });
 });
 // Fish Audio: ключ и голос из их библиотеки.
 function setFishOptions(list) {
@@ -2258,7 +2368,9 @@ field(voicePage, 'speechRate').addEventListener('change', (e) => saveSettings({ 
 
 $('testVoiceBtn').addEventListener('click', () => {
   tts.stop();
-  tts.enqueue(`Привет! Я ${settings.name}. Так звучит мой голос.`);
+  const lang = settings.lang || 'ru';
+  if (lang !== 'uk') tts.enqueue(`Привет! Я ${settings.name}. Это мой голос.`);
+  if (lang !== 'ru') tts.enqueue(`Привіт! Я ${settings.name}. Ось так звучить мій голос українською.`);
 });
 
 field(aiPage, 'provider').addEventListener('change', (e) => {
@@ -2426,8 +2538,8 @@ async function refreshModels() {
   setStatus('загружаю список моделей…');
   try {
     nvidiaModelList = await window.tasi.nvidiaModels(typed);
-    const keep = nvidiaModelList.includes(settings.nvidiaModel) ? settings.nvidiaModel : nvidiaModelList[0];
-    setModelOptions(nvidiaModelList, keep);
+    // Сохранённая модель остаётся выбранной, даже если её нет в списке: иначе «Сохранить» молча сменит модель.
+    setModelOptions(nvidiaModelList, settings.nvidiaModel || nvidiaModelList[0]);
     setStatus(`доступно моделей: ${nvidiaModelList.length}`);
   } catch (err) {
     setStatus(cleanError(err));
@@ -2734,6 +2846,33 @@ function noteActivity(reply = false) {
   if (reply) initiative.streak = 0;
 }
 setInterval(() => initiative.tick(), 15000);
+
+// Смотрим вместе (src/senses/together.js): главный процесс решил, что в фильме подходящий момент.
+// Говорим тем же путём, что и «заговорить первой», но только если сейчас ничего другого не идёт.
+window.tasi.onWatchMoment(async () => {
+  if (initiative.running || !settings.ready || settings.mode === 'quiet') return;
+  if (busy || mic.active || mic.starting || mic.transcribing || listen.speech || listen.transcribing || tts.speaking || tts.held || barge.state !== 'idle' || input.value.trim()) return;
+  initiative.running = true;
+  setBusy(true);
+  let finish;
+  initiative.done = new Promise((r) => (finish = r));
+  try {
+    const text = await window.tasi.proactive(0, 'watch');
+    if (text && settings.mode !== 'quiet') {
+      replyEls.proactive = addMessage('bot proactive', text);
+      if (settings.autoSpeak) {
+        tts.feed(text + ' ', true, 'proactive');
+        tts.flush();
+      }
+      listen.replied(); // можно ответить ей голосом без имени
+    }
+  } finally {
+    initiative.lastActivity = Date.now(); // обычная инициатива во время фильма не лезет следом
+    initiative.running = false;
+    setBusy(false);
+    finish();
+  }
+});
 window.tasi.onLifeUrge(() => (initiative.urge = Date.now()));
 
 function applySettings() {
@@ -2749,7 +2888,7 @@ function applySettings() {
 
 function greet() {
   if (!settings.ready) {
-    addMessage('bot', `Привет! Я ${settings.name}. Чтобы мы могли поговорить, откройте настройки (кнопка с ползунками вверху), вкладку «ИИ», и вставьте ключ. Бесплатный ключ можно получить у NVIDIA.`);
+    addMessage('bot', `Привет! Я ${settings.name}. Чтобы мы могли поговорить, откройте настройки (кнопка с ползунками вверху), раздел «ИИ и интернет», и вставьте ключ. Бесплатный ключ можно получить у NVIDIA.`);
   } else {
     addMessage('bot', settings.alwaysListen && settings.mode !== 'quiet'
       ? `Привет! Я ${settings.name}. Я слушаю: просто позови меня по имени.`
